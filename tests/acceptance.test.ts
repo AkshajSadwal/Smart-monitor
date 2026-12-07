@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,rmSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import test,{type TestContext} from 'node:test';
@@ -14,7 +14,9 @@ import {defaults,unknownMetrics,watchlist,type BrowserAccount,type Candidate} fr
 const epoch=Date.parse('2026-11-24T12:00:00Z'),minute=60_000,day=24*60*minute;
 const localRule=watchlist.parse({name:'Kernel updates',terms:[{direction:'include',kind:'word',text:'kernel'}],cooldownSeconds:0});
 function database(t:TestContext){
-  const root=mkdtempSync(resolve('.local/acceptance-'));
+  const local=resolve('.local');
+  mkdirSync(local,{recursive:true});
+  const root=mkdtempSync(join(local,'acceptance-'));
   const path=join(root,'monitor.sqlite');
   t.after(()=>rmSync(root,{recursive:true,force:true}));
   return path;

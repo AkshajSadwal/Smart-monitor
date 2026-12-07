@@ -1,5 +1,5 @@
 import {performance} from 'node:perf_hooks';
-import {mkdtempSync,rmSync} from 'node:fs';
+import {mkdirSync,mkdtempSync,rmSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import {cpus,platform,arch,release,totalmem} from 'node:os';
@@ -79,7 +79,9 @@ const sample=(label:string,start:number,before:NodeJS.CpuUsage)=>{
   return {label,elapsedMs:Math.round(elapsedMs),cpuMs:Math.round((work.user+work.system)/1000),
     cpuPercentOfOneCore:Number(((work.user+work.system)/(elapsedMs*10)).toFixed(2)),rssMiB:mib(process.memoryUsage().rss)};
 };
-const folder=mkdtempSync(resolve('.local/acceptance-performance-'));
+const local=resolve('.local');
+mkdirSync(local,{recursive:true});
+const folder=mkdtempSync(join(local,'acceptance-performance-'));
 const history=new Store(join(folder,'monitor.sqlite'),now);
 let clock=now;
 const runner=new Monitor(history,()=>clock,async()=> 'unavailable');
