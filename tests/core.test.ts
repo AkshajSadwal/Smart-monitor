@@ -45,7 +45,7 @@ test('golden 65 to 83, unavailable signals, normalized score and feedback',()=>{
   assert.equal(measured.signals.find(s=>s.key==='velocity')?.detail,'Measured growth per hour');
   assert.equal(scorePost(p2,basic,defaults).result?.score,80);
   assert.ok(!scorePost({...later,metrics:{...later.metrics,likes:0}},basic,defaults,{previous:{collectedAt:now,metrics:p1.metrics}}).result?.signals.some(s=>s.key==='velocity'));
-  const scores=scorePost({...p3,metrics:{...p3.metrics,likes:Math.round(Math.sqrt(501)-1)}},strict,defaults,{favorite:true}).result!;
+  const scores=scorePost({...p3,createdAt:null,metrics:{...p3.metrics,likes:Math.round(Math.sqrt(501)-1)}},strict,defaults,{favorite:true}).result!;
   assert.equal(scores.score,85);
   assert.ok(scorePost(p1,basic,defaults,{feedback:1}).result!.score>first.score);
   const personal=scorePost(p1,basic,defaults,{following:1,likedAuthor:1}).result!;
@@ -83,7 +83,7 @@ test('persisted pipeline, coalescing, delayed growth, restart, and deletion isol
     monitor=new Monitor(store,()=>clock,fake);
     await monitor.tick();
     assert.equal(store.count("SELECT count(*) n FROM notifications WHERE canonical_id='demo-01' AND dispatch_state='unknown'"),1);
-    assert.equal(store.count("SELECT count(*) n FROM schema_migrations"),6);
+    assert.equal(store.count("SELECT count(*) n FROM schema_migrations"),7);
     assert.equal(store.paused,false);
   } finally {if(store.db.open)store.close();rmSync(folder,{recursive:true,force:true});}
 });
@@ -107,6 +107,10 @@ test('local API protects host, nonce, origin, CSRF, conflicts and data validatio
     assert.equal((await exchange()).statusCode,403);
     const cookie=String(session.headers['set-cookie']).split(';')[0];
     const headers={host,origin,cookie,'x-monitor-csrf':session.json().csrf};
+    assert.equal((await api.inject({url:'/api/v1/session',headers:{host,cookie}})).statusCode,403);
+    assert.equal((await api.inject({url:'/api/v1/overview',headers:{host,cookie,'sec-fetch-site':'same-site'}})).statusCode,403);
+    const html=await api.inject({url:'/',headers:{host}});
+    assert.doesNotMatch(String(html.headers['content-security-policy']),/script-src[^;]*unsafe-inline/);
     assert.equal((await api.inject({method:'POST',url:'/api/v1/watchlists',headers:{host,origin,cookie},payload:basic})).statusCode,403);
     assert.equal((await api.inject({method:'POST',url:'/api/v1/watchlists',headers:{...headers,origin:'https://example.invalid'},payload:basic})).statusCode,403);
     assert.equal((await api.inject({method:'POST',url:'/api/v1/watchlists',headers,payload:{...basic,standard:90,immediate:85}})).statusCode,400);
@@ -116,10 +120,10 @@ test('local API protects host, nonce, origin, CSRF, conflicts and data validatio
     assert.equal((await api.inject({method:'PATCH',url:'/api/v1/watchlists/'+list.id,headers:{...headers,'if-match':'0'},payload:{enabled:false}})).statusCode,409);
     assert.equal((await api.inject({method:'PUT',url:'/api/v1/monitor',headers,payload:{paused:false}})).statusCode,200);
     await monitor.tick();
-    const feed=await api.inject({url:'/api/v1/posts?source=mock&limit=1',headers:{host,cookie}});
+    const feed=await api.inject({url:'/api/v1/posts?source=mock&limit=1',headers});
     assert.equal(feed.statusCode,200);
     assert.equal(feed.json().items.length,1);
-    assert.equal((await api.inject({url:'/api/v1/posts?sort=score&cursor='+feed.json().cursor,headers:{host,cookie}})).statusCode,400);
+    assert.equal((await api.inject({url:'/api/v1/posts?sort=score&cursor='+feed.json().cursor,headers})).statusCode,400);
     assert.equal((await api.inject({method:'PUT',url:'/api/v1/sources/session/active',headers})).statusCode,409);
   } finally {await api.close();store.close();}
 });
@@ -145,6 +149,11 @@ test('quiet hours and the daily cap suppress immediate alerts without replay',as
   } finally {store.close();}
 });
 
+function rewindQuality(db:Database.Database){
+  db.exec(`DROP TABLE digest_entries; DROP TABLE account_posts; DROP TABLE local_accounts; DROP TABLE author_quality; DROP TABLE quality_overrides; DROP TABLE quality_links; DROP TABLE post_quality;
+    DROP INDEX notifications_list_day; ALTER TABLE author_preferences DROP COLUMN trusted; DELETE FROM schema_migrations WHERE version=7;`);
+}
+
 test('a previous SQLite version upgrades in place and a newer version fails closed',()=>{
   const folder=mkdtempSync(join(process.cwd(),'.state-test-'));
   const path=join(folder,'previous.sqlite');
@@ -155,6 +164,7 @@ test('a previous SQLite version upgrades in place and a newer version fails clos
     current.db.transaction(()=>current.persist(sample,now))();
     current.close();
     const previous=new Database(path);
+    rewindQuality(previous);
     previous.exec(`DROP TABLE post_sources; DROP INDEX jobs_collector; DROP INDEX notifications_collector;
       ALTER TABLE monitoring_jobs DROP COLUMN collector; ALTER TABLE notifications DROP COLUMN collector;
       DELETE FROM data_sources WHERE id IN ('session','hosted','manual'); DROP INDEX canonical_history;
@@ -162,7 +172,7 @@ test('a previous SQLite version upgrades in place and a newer version fails clos
     previous.close();
     const upgraded=new Store(path,now);
     assert.equal(upgraded.lists[0].id,list.id);
-    assert.equal(upgraded.count('SELECT count(*) n FROM schema_migrations'),6);
+    assert.equal(upgraded.count('SELECT count(*) n FROM schema_migrations'),7);
     assert.equal(upgraded.post(upgraded.row('mock',sample.id)!).collector,'mock');
     upgraded.run("INSERT INTO schema_migrations VALUES (999,'future',0)");
     upgraded.close();
@@ -189,6 +199,7 @@ test('a schema 5 remote profile upgrades paused with saved posts, provenance and
     before.persist({...sample,namespace:'x',id:'42',canonicalId:'42',authorId:null,text:'',collector:'session'},now);
     before.run("INSERT INTO post_display VALUES ('x','42',json_object('shared','Previous chosen excerpt'))");
     before.run("DELETE FROM data_sources WHERE id='manual'");
+    rewindQuality(before.db);
     before.run('DELETE FROM schema_migrations WHERE version=6');
     before.close();
     const upgraded=new Store(path,now);
@@ -203,6 +214,7 @@ test('a schema 5 remote profile upgrades paused with saved posts, provenance and
     assert.deepEqual(upgraded.get("SELECT read_at,collector FROM notifications WHERE id='history'"),{read_at:now,collector:'hosted'});
     assert.equal(upgraded.post(upgraded.row('x','42')!,true).text,'Previous chosen excerpt');
     assert.ok(upgraded.post(upgraded.row('x','42')!,true).provenance?.includes('manual'));
+    assert.equal(upgraded.count("SELECT count(*) n FROM account_posts WHERE post_id='42' AND slot='default'"),1);
     assert.deepEqual(upgraded.db.pragma('foreign_key_check'),[]);
     upgraded.close();
   } finally {rmSync(folder,{recursive:true,force:true});}

@@ -1,8 +1,10 @@
 import asyncio
+import gzip
 import json
 import runpy
 import sqlite3
 import sys
+import time
 import unittest
 from contextlib import closing
 from pathlib import Path
@@ -70,14 +72,80 @@ class PolicyTest(unittest.TestCase):
                 await asyncio.gather(*(client.get(f"https://abs.twimg.com/fixture-{i}.js") for i in range(2)))
                 for page in range(3):
                     await client.get("https://x.com/i/api/graphql/fixture/SearchTimeline")
-                    yield Post(page + 1)
+                    for index in range(20):
+                        yield Post(page * 20 + index + 1)
 
         request = self.request("search", query="sqlite")
         with patch.object(httpx.AsyncHTTPTransport, "handle_async_request", upstream), patch.object(twscrape.API, "search", search):
             reply = asyncio.run(scope["live_request"](request))
         self.assertEqual(reply["status"], 200)
-        self.assertEqual([p["id"] for p in reply["items"]], ["1", "2"])
+        self.assertEqual([p["id"] for p in reply["items"]], [str(i) for i in range(1, 41)])
         self.assertEqual(len(calls), 4)
+
+    def test_optional_work_preserves_two_search_requests_across_accounts(self):
+        calls = []
+        now = 2 * DAY
+        with closing(sqlite3.connect(self.db)) as db, db:
+            db.execute("INSERT INTO settings VALUES (?,?)", (scope["REQUEST_KEY"], json.dumps([now - 1000] * 58)))
+
+        async def upstream(_self, request):
+            calls.append(request.url.path)
+            return httpx.Response(200, json={"data": {}})
+
+        async def following(_api, _identity, limit):
+            async with tws_http.make_client(backend="httpx") as client:
+                await client.get("https://x.com/i/api/graphql/fixture/Following")
+            return
+            yield
+
+        async def lookup(_api, _id):
+            async with tws_http.make_client(backend="httpx") as client:
+                await client.get("https://x.com/i/api/graphql/fixture/Lookup")
+
+        async def search(_api, _query, limit):
+            async with tws_http.make_client(backend="httpx") as client:
+                for _ in range(2):
+                    await client.get("https://x.com/i/api/graphql/fixture/Search")
+            return
+            yield
+
+        options = self.request("following", accountId="123")
+        search_request = self.request("search", query="kernel")
+        search_request["credentials"]["handle"] = "other_account"
+        with patch("time.time", return_value=now / 1000), \
+             patch.object(httpx.AsyncHTTPTransport, "handle_async_request", upstream), \
+             patch.object(twscrape.API, "following", following), patch.object(twscrape.API, "search", search), \
+             patch.object(twscrape.API, "tweet_details", lookup):
+            self.assertEqual(asyncio.run(scope["live_request"](options))["status"], 204)
+            self.assertEqual(asyncio.run(scope["live_request"](self.request("lookup", ids=["123"])))["status"], 204)
+            self.assertEqual(asyncio.run(scope["live_request"](search_request))["status"], 200)
+        self.assertEqual(calls, ["/i/api/graphql/fixture/Search"] * 2)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(len(json.loads(db.execute("SELECT value_json FROM settings WHERE key=?", (scope["REQUEST_KEY"],)).fetchone()[0])), 60)
+
+    def test_failed_attempt_and_subsequent_retry_both_count(self):
+        attempts = 0
+
+        async def upstream(_self, _request):
+            nonlocal attempts
+            attempts += 1
+            if attempts == 1:
+                raise httpx.ConnectError("offline fixture failure")
+            return httpx.Response(200, json={"data": {}})
+
+        async def profile(_api, handle):
+            async with tws_http.make_client(backend="httpx") as client:
+                await client.get("https://x.com/i/api/graphql/fixture/Profile")
+            return type("User", (), {"id": 123, "username": handle})()
+
+        now = 2 * DAY
+        with patch("time.time", return_value=now / 1000), \
+             patch.object(httpx.AsyncHTTPTransport, "handle_async_request", upstream), patch.object(twscrape.API, "user_by_login", profile):
+            self.assertEqual(asyncio.run(scope["live_request"](self.request("profile")))["status"], 503)
+            self.assertEqual(asyncio.run(scope["live_request"](self.request("profile")))["status"], 200)
+        self.assertEqual(attempts, 2)
+        with closing(sqlite3.connect(self.db)) as db:
+            self.assertEqual(json.loads(db.execute("SELECT value_json FROM settings WHERE key=?", (scope["REQUEST_KEY"],)).fetchone()[0]), [now, now])
 
     def test_rate_limit_is_persisted_and_redirects_are_never_followed(self):
         calls = []
@@ -101,10 +169,83 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(scope["response_block"](302, {"location": "/account/access"}, 0), (428, None))
         self.assertEqual(scope["response_block"](302, {"location": "/i/flow/login"}, 0), (401, None))
 
+    def test_only_upstream_auth_rejections_report_expiry(self):
+        async def profile(_api, _handle):
+            async with tws_http.make_client(backend="httpx") as client:
+                await client.get("https://x.com/i/api/graphql/fixture/Profile")
+
+        fixtures = [
+            (httpx.Response(401), 401, "upstream-auth-rejected"),
+            (httpx.Response(200, json={"errors": [{"code": 32}]}), 401, "upstream-auth-rejected"),
+            (httpx.Response(403), 403, "upstream-restricted"),
+            (httpx.Response(200, content=b'invalid JSON'), 503, "upstream-response-invalid"),
+            (httpx.Response(200, stream=httpx.ByteStream(b"x" * (scope["MAX_RESPONSE"] + 1))), 503, "upstream-response-invalid"),
+            (httpx.ConnectError("fixture connection failed"), 503, "upstream-network-failure"),
+            (httpx.Response(200, json={"data": {}}), 503, "worker-profile-unavailable"),
+        ]
+        with patch.object(twscrape.API, "user_by_login", profile):
+            for response, status, reason in fixtures:
+                with self.subTest(reason=reason, status=status):
+                    async def upstream(_self, _request):
+                        if isinstance(response, Exception):
+                            raise response
+                        return response
+
+                    with patch.object(httpx.AsyncHTTPTransport, "handle_async_request", upstream):
+                        self.assertEqual(asyncio.run(scope["live_request"](self.request("profile"))),
+                                         {"status": status, "reason": reason})
+        invalid = self.request("profile")
+        invalid["credentials"]["csrfToken"] = ""
+        self.assertEqual(asyncio.run(scope["live_request"](invalid)),
+                         {"status": 503, "reason": "worker-credentials-invalid"})
+
+    def test_parser_errors_are_sanitized_before_any_dump(self):
+        from twscrape import models
+
+        async def malformed(_api, _handle):
+            with patch("builtins.open", side_effect=AssertionError("unexpected file access")):
+                models._write_dump("user", ValueError(), {"private": "fixture"}, {})
+
+        with patch.object(twscrape.API, "user_by_login", malformed):
+            self.assertEqual(asyncio.run(scope["live_request"](self.request("profile"))),
+                             {"status": 503, "reason": "upstream-response-invalid"})
+
+    def test_compressed_pages_have_an_expanded_size_limit(self):
+        def page(body):
+            return httpx.Response(200, headers={"content-encoding": "gzip"}, stream=httpx.ByteStream(gzip.compress(body)))
+
+        self.assertEqual(asyncio.run(scope["limited_body"](page(b"fixture"))), b"fixture")
+        with self.assertRaises(ValueError):
+            asyncio.run(scope["limited_body"](page(b"a" * (scope["MAX_RESPONSE"] + 1))))
+
     def request(self, operation, **kwargs):
         return {"operation": operation, "db": self.db,
                 "credentials": {"handle": "fixture", "authToken": "fixture", "csrfToken": "fixture"}, **kwargs}
 
 
 if __name__ == "__main__":
-    unittest.main(argv=sys.argv[:1])
+    wall, cpu = time.perf_counter(), time.process_time()
+    result = unittest.main(argv=sys.argv[:1], exit=False).result
+    if "--measure" in sys.argv and sys.platform == "win32":
+        import ctypes
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            _fields_ = [("size", wintypes.DWORD), ("faults", wintypes.DWORD)] + [
+                (name, ctypes.c_size_t) for name in (
+                    "peak", "working", "peak_paged", "paged", "peak_nonpaged", "nonpaged", "pagefile", "peak_pagefile",
+                )
+            ]
+
+        memory = Counters()
+        memory.size = ctypes.sizeof(memory)
+        get_process = ctypes.windll.kernel32.GetCurrentProcess
+        get_process.restype = wintypes.HANDLE
+        get_memory = ctypes.windll.psapi.GetProcessMemoryInfo
+        get_memory.argtypes = (wintypes.HANDLE, ctypes.POINTER(Counters), wintypes.DWORD)
+        if get_memory(get_process(), ctypes.byref(memory), memory.size):
+            print(json.dumps({"label": "Python mocked policy suite", "cases": result.testsRun,
+                              "elapsedMs": round((time.perf_counter() - wall) * 1000),
+                              "cpuMs": round((time.process_time() - cpu) * 1000),
+                              "peakWorkingSetMiB": round(memory.peak / 1048576, 2)}))
+    sys.exit(not result.wasSuccessful())

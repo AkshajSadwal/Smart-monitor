@@ -58,6 +58,7 @@ export default function RobotScene({ fallback, visible, still, mode, enteredAt, 
     };
     setDetail();
     let frame = 0;
+    let nextDraw:ReturnType<typeof setTimeout>|undefined;
     let canDraw = false;
     const draw = (now: number) => {
       frame = 0;
@@ -74,14 +75,15 @@ export default function RobotScene({ fallback, visible, still, mode, enteredAt, 
       canvas.dataset.characterState = pose.state;
       // Assess sustained frame pressure once; never oscillate between quality levels.
       if (!lowDetail && lastDraw && now - lastDraw < 150 && samples < 120) {
-        samples++; if (now - lastDraw > 28) slowFrames++;
+        samples++; if (now - lastDraw > (pose.state==='IDLE'?95:60)) slowFrames++;
         if (samples === 120 && slowFrames > 85) { lowDetail = true; setDetail(); renderer.setPixelRatio(1); }
       }
       lastDraw = now;
       renderer.render(scene, camera);
-      if (!config.still) frame = requestAnimationFrame(draw);
+      if (!config.still) nextDraw=setTimeout(()=>{frame=requestAnimationFrame(draw);},pose.state==='IDLE'?55:22);
     };
     const refresh = () => {
+      clearTimeout(nextDraw);
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(draw);
     };
@@ -106,6 +108,7 @@ export default function RobotScene({ fallback, visible, still, mode, enteredAt, 
 
     return () => {
       controls.current = null;
+      clearTimeout(nextDraw);
       cancelAnimationFrame(frame);
       resize.disconnect();
       canvas.removeEventListener("webglcontextlost", loseContext);

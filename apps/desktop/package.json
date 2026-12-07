@@ -19,6 +19,7 @@
     "files": [
       "main.cjs",
       "account.cjs",
+      "visibility.cjs",
       "tray.png",
       "package.json",
       {
@@ -64,9 +65,13 @@
       "maintainer": "Smart Monitor contributors"
     },
     "nsis": {
+      "artifactName": "Smart-Monitor-${version}-windows-${arch}-setup.${ext}",
       "oneClick": false,
       "perMachine": false,
+      "allowElevation": false,
+      "createDesktopShortcut": true,
       "createStartMenuShortcut": true,
+      "deleteAppDataOnUninstall": false,
       "shortcutName": "Smart Monitor",
       "include": "installer.nsh"
     },

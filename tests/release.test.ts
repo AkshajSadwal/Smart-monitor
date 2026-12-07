@@ -47,7 +47,7 @@ test('official widgets are gated, sandboxed and confined to valid X identifiers'
     const boot=await api.inject({method:'POST',url:'/api/control/bootstrap',headers:{host,'x-monitor-control':'fixture-control'},payload:{}});
     const session=await api.inject({method:'POST',url:'/api/v1/session',headers:{host,origin},payload:{nonce:new URL(boot.json().url).hash.slice(6)}});
     const headers={host,cookie:String(session.headers['set-cookie']).split(';')[0],'sec-fetch-dest':'iframe'};
-    const url='/api/v1/embed/x/'+candidate.id;
+    const url='/api/v1/embed/x/'+candidate.id+'?view='+session.json().view;
     assert.equal((await api.inject({url,headers})).statusCode,404);
     store.set('preferences',{...defaults,officialEmbeds:true});
     const response=await api.inject({url,headers});
@@ -55,6 +55,6 @@ test('official widgets are gated, sandboxed and confined to valid X identifiers'
     assert.match(response.body,/https:\/\/platform.twitter.com\/widgets.js/);
     assert.match(String(response.headers['content-security-policy']),/sandbox allow-scripts/);
     assert.doesNotMatch(response.body,/fixture_account|fixture-control/);
-    assert.equal((await api.inject({url:'/api/v1/embed/x/untrusted',headers})).statusCode,400);
+    assert.equal((await api.inject({url:'/api/v1/embed/x/untrusted?view='+session.json().view,headers})).statusCode,400);
   }finally{await api.close();store.close();}
 });

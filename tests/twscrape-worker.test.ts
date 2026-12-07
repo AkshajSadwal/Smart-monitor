@@ -1,6 +1,6 @@
 import {strict as assert} from 'node:assert';
 import {spawnSync} from 'node:child_process';
-import {existsSync,mkdirSync,mkdtempSync,rmdirSync,rmSync,writeFileSync} from 'node:fs';
+import {existsSync,mkdirSync,mkdtempSync,readFileSync,rmdirSync,rmSync,writeFileSync} from 'node:fs';
 import {join,resolve} from 'node:path';
 import {setTimeout as delay} from 'node:timers/promises';
 import test from 'node:test';
@@ -62,14 +62,27 @@ test('cancellation terminates an in-flight worker and permits the following requ
   const marker=join(fixture,'started');
   const controller=new AbortController();
   try{
-    writeFileSync(script,'from pathlib import Path\nfrom time import sleep\nPath(__file__).with_name("started").touch()\nsleep(60)\n');
+    writeFileSync(script,'from pathlib import Path\nfrom time import sleep\nfrom os import getpid\nPath(__file__).with_name("started").write_text(str(getpid()))\nsleep(60)\n');
     const worker=new TwscrapeWorker(python,fixture);
-    const cancelled=assert.rejects(worker.normalize(exportLine,now,controller.signal),{name:'AbortError'});
+    const credentials={handle:'fixture',authToken:'fixture',csrfToken:'fixture'};
+    const cancelled=assert.rejects(worker.live('search','fixture-db',credentials,{},controller.signal),{name:'AbortError'});
     const end=Date.now()+3000;
     while(!existsSync(marker)&&Date.now()<end)await delay(15);
     assert.ok(existsSync(marker));
+    const pid=Number(readFileSync(marker,'utf8'));
+    assert.ok(Number.isSafeInteger(pid)&&pid>0);
+    assert.deepEqual(await worker.live('following','fixture-db',credentials,{},AbortSignal.timeout(1000)),{status:503,reason:'worker-busy'});
     controller.abort();
     await cancelled;
+    for(let i=0;i<50;i++){
+      try{process.kill(pid,0);}catch{break;}
+      await delay(20);
+    }
+    assert.throws(()=>process.kill(pid,0),{code:'ESRCH'});
+    writeFileSync(script,'import sys\nsys.exit(7)\n');
+    await assert.rejects(worker.live('search','fixture-db',credentials,{},AbortSignal.timeout(1500)),/Worker unavailable/);
+    writeFileSync(script,'import json, sys\njson.load(sys.stdin)\nprint(json.dumps({"result":{"status":200,"items":[]}}))\n');
+    assert.deepEqual(await worker.live('search','fixture-db',credentials,{},AbortSignal.timeout(1500)),{status:200,items:[]});
     writeFileSync(script,'import json\nimport sys\njson.load(sys.stdin)\nprint(\'{"result":{"status":"Package missing"}}\')\n');
     assert.deepEqual(await worker.status(),{status:'Package missing'});
   }finally{

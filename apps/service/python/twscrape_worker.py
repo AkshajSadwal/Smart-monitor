@@ -7,6 +7,7 @@ import re
 import sqlite3
 import sys
 import time
+import zlib
 from contextlib import aclosing, closing
 from datetime import datetime
 from email.utils import parsedate_to_datetime
@@ -14,6 +15,7 @@ from importlib.metadata import PackageNotFoundError, version
 
 
 MAX_REQUEST = 160 * 1024
+MAX_RESPONSE = 8 * 1024 * 1024
 MAX_POSTS = 50
 REQUEST_KEY = "twscrape:requests"
 HOLD_KEY = "twscrape:hold"
@@ -21,6 +23,8 @@ HOUR = 3_600_000
 DAY = 24 * HOUR
 HOURLY_LIMIT = 60
 DAILY_LIMIT = 600
+SEARCH_RESERVE = 2
+SEARCH_PRIORITY = object()
 
 
 def package_status():
@@ -91,6 +95,15 @@ def normalize_post(post, now):
         raise ValueError
     user = post.get("user")
     user = user if isinstance(user, dict) else {}
+    author_created = None
+    try:
+        registered = datetime.fromisoformat(user.get("created", ""))
+        if registered.tzinfo is not None:
+            date_ms = int(registered.timestamp() * 1000)
+            if 0 < date_ms <= now:
+                author_created = date_ms
+    except (ValueError, OSError, OverflowError, TypeError):
+        pass
     handle = user.get("username")
     if not isinstance(handle, str) or not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle):
         handle = None
@@ -116,6 +129,8 @@ def normalize_post(post, now):
     return {
         "namespace": "x", "id": post_id, "canonicalId": post_id, "text": text,
         "authorId": identifier(user.get("id_str", user.get("id"))),
+        "authorCreatedAt": author_created,
+        "authorPostCount": count(user.get("statusesCount")) if author_created is not None else None,
         "handle": handle.lower() if handle else None,
         "displayName": string(user.get("displayname"), 100),
         "language": string(post.get("lang"), 16), "createdAt": created_at, "kind": kind,
@@ -137,7 +152,7 @@ def normalize_export(text, now):
     return [normalize_post(json.loads(line), now) for line in lines]
 
 
-def reserve_request(db, now):
+def reserve_request(db, now, optional=False):
     """Debit an attempt before sending it. Return the earliest retry time at the cap."""
     with closing(sqlite3.connect(db, timeout=2)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -151,6 +166,8 @@ def reserve_request(db, now):
                    stamps[-DAILY_LIMIT] + DAY if len(stamps) >= DAILY_LIMIT else 0)
         if hold:
             return hold
+        if optional and (len(hourly) >= HOURLY_LIMIT - SEARCH_RESERVE or len(stamps) >= DAILY_LIMIT - SEARCH_RESERVE):
+            return SEARCH_PRIORITY
         stamps.append(now)
         stamps.sort()
         connection.execute("INSERT INTO settings(key,value_json) VALUES (?,?) "
@@ -189,15 +206,41 @@ def response_block(status, headers, now):
     return None
 
 
+async def limited_body(response):
+    # Limit both transferred and expanded bytes before handing an upstream page to the parser.
+    if response.is_stream_consumed:
+        if len(response.content) > MAX_RESPONSE:
+            raise ValueError
+        return response.content
+    encoding = response.headers.get("content-encoding", "identity").lower()
+    if encoding not in ("identity", "gzip", "deflate"):
+        raise ValueError
+    decoder = None if encoding == "identity" else zlib.decompressobj(31 if encoding == "gzip" else 15)
+    result = bytearray()
+    transferred = 0
+    async for chunk in response.aiter_raw():
+        transferred += len(chunk)
+        if transferred > MAX_RESPONSE:
+            raise ValueError
+        data = decoder.decompress(chunk, MAX_RESPONSE - len(result) + 1) if decoder else chunk
+        if len(result) + len(data) > MAX_RESPONSE:
+            raise ValueError
+        result.extend(data)
+    if decoder and (not decoder.eof or decoder.unused_data):
+        raise ValueError
+    return bytes(result)
+
+
 async def live_request(request):
     if package_status()["status"] != "Ready":
-        return {"status": 503}
+        return {"status": 503, "reason": "worker-unavailable"}
     import httpx
     from twscrape import API, Account, AccountsPool, AbortReqError, XClIdParseError, set_log_level
-    from twscrape import http as transport_module
+    from twscrape import http as transport_module, models
 
     os.environ["TWS_HTTP_BACKEND"] = "httpx"
     os.environ.pop("TWS_PROXY", None)
+    os.environ.pop("SSLKEYLOGFILE", None)
     set_log_level("CRITICAL")
     operation, db, credentials = request["operation"], request["db"], request["credentials"]
     if operation not in ("profile", "search", "lookup", "following") or not isinstance(db, str):
@@ -206,7 +249,7 @@ async def live_request(request):
     if not re.fullmatch(r"[A-Za-z0-9_]{1,15}", handle) or not all(
         isinstance(value, str) and re.fullmatch(r"[!-~]{1,1024}", value) for value in (auth, csrf)
     ):
-        return {"status": 401}
+        return {"status": 503, "reason": "worker-credentials-invalid"}
     account = Account(username=handle, password="_", email="", email_password="", user_agent="SmartMonitor/0.1",
                       active=True, cookies={"auth_token": auth, "ct0": csrf})
     lock = asyncio.Lock()
@@ -216,12 +259,20 @@ async def live_request(request):
     class Stop(AbortReqError):
         pass
 
-    def stop(status, retry=None):
+    def stop(status, retry=None, reason=None):
         nonlocal blocked
         blocked = {"status": status, **({"retryAt": retry} if retry else {})}
+        if reason:
+            blocked["reason"] = reason
         if status == 429 and retry:
             remember_hold(db, retry)
         raise Stop()
+
+    # The pinned parser otherwise writes raw account responses into a shared temp directory.
+    def reject_parse_error(*_args):
+        stop(503, reason="upstream-response-invalid")
+
+    models._write_dump = reject_parse_error
 
     class GuardedTransport(httpx.AsyncHTTPTransport):
         async def handle_async_request(self, outbound):
@@ -232,9 +283,9 @@ async def live_request(request):
                 url = outbound.url
                 static = url.host == "abs.twimg.com" and url.path.endswith(".js")
                 if url.scheme != "https" or url.port not in (None, 443) or (url.host != "x.com" and not static):
-                    stop(403)
+                    stop(403, reason="upstream-restricted")
                 if outbound.method != "GET" or url.path.startswith(("/i/flow/", "/account/access")):
-                    stop(428)
+                    stop(428, reason="upstream-verification")
                 if static:
                     for name in ("cookie", "authorization", "x-csrf-token"):
                         outbound.headers.pop(name, None)
@@ -242,42 +293,64 @@ async def live_request(request):
                 if search and pages >= 2:
                     stop(206)
                 now = int(time.time() * 1000)
-                hold = reserve_request(db, now)
+                hold = reserve_request(db, now, optional=operation in ("lookup", "following"))
+                if hold is SEARCH_PRIORITY:
+                    stop(204)
                 if hold:
-                    stop(429, hold)
+                    stop(429, hold, "request-limited")
                 pages += int(search)
                 try:
+                    outbound.headers["accept-encoding"] = "gzip, deflate"
                     response = await super().handle_async_request(outbound)
                     try:
                         limited = response_block(response.status_code, response.headers, int(time.time() * 1000))
                         if limited:
-                            stop(*limited)
+                            status, retry = limited
+                            if static and status == 401:
+                                stop(403, reason="upstream-restricted")
+                            reason = {401: "upstream-auth-rejected", 403: "upstream-restricted",
+                                      428: "upstream-verification", 429: "request-limited"}[status]
+                            stop(status, retry, reason)
                         if 300 <= response.status_code < 400 and not static:
-                            stop(403)
+                            stop(403, reason="upstream-restricted")
                         if "/graphql/" in url.path and response.status_code >= 400:
-                            stop(503)
-                        await response.aread()
+                            stop(503, reason="upstream-error")
+                        try:
+                            body = await limited_body(response)
+                        except (ValueError, zlib.error):
+                            stop(503, reason="upstream-response-invalid")
+                        headers = response.headers.copy()
+                        headers.pop("content-encoding", None)
+                        headers.pop("content-length", None)
+                        buffered = httpx.Response(response.status_code, headers=headers, content=body,
+                                                  extensions=response.extensions)
                         if "/graphql/" in url.path:
                             if "text/html" in response.headers.get("content-type", ""):
-                                stop(428)
-                            data = response.json()
-                            codes = {error.get("code") for error in data.get("errors", []) if isinstance(error, dict)}
+                                stop(428, reason="upstream-verification")
+                            try:
+                                data = buffered.json()
+                                errors = data.get("errors", []) if isinstance(data, dict) else None
+                                if not isinstance(errors, list):
+                                    raise ValueError
+                                codes = {error.get("code") for error in errors if isinstance(error, dict) and type(error.get("code")) is int}
+                            except ValueError:
+                                stop(503, reason="upstream-response-invalid")
                             if codes & {32, 89, 215}:
-                                stop(401)
+                                stop(401, reason="upstream-auth-rejected")
                             if codes & {64, 63, 326}:
-                                stop(403)
+                                stop(403, reason="upstream-restricted")
                             if 88 in codes:
-                                stop(429, now + 15 * 60_000)
-                        return response
+                                stop(429, now + 15 * 60_000, "request-limited")
+                        return buffered
                     finally:
                         await response.aclose()
                 except httpx.TransportError:
-                    stop(503)
+                    stop(503, reason="upstream-network-failure")
 
     class PlainClient(transport_module.HttpxClient):
         def __init__(self, *, proxy=None, headers=None, seed=None):
             if proxy is not None:
-                stop(403)
+                stop(403, reason="upstream-restricted")
             self._httpx = httpx
             self._client = httpx.AsyncClient(headers=headers, trust_env=False, follow_redirects=False,
                                              transport=GuardedTransport(retries=0, trust_env=False), timeout=7)
@@ -292,11 +365,15 @@ async def live_request(request):
             pass
 
         async def lock_until(self, username, queue, reset_at, req_count=0):
-            stop(429, reset_at * 1000)
+            stop(429, reset_at * 1000, "request-limited")
 
-        async def mark_inactive(self, *args):
+        async def mark_inactive(self, _username, message):
             account.active = False
-            stop(401)
+            if message == "Logged-out X web app":
+                stop(401, reason="upstream-logged-out-page")
+            if message == "Missing authentication cookies":
+                stop(503, reason="worker-credentials-invalid")
+            stop(403, reason="worker-account-inactive")
 
     transport_module.HttpxClient = PlainClient
     api = API(SingleSession(raise_when_no_account=True))
@@ -305,7 +382,8 @@ async def live_request(request):
     try:
         if operation == "profile":
             user = await api.user_by_login(handle)
-            return {"status": 200, "id": str(user.id), "handle": user.username} if user else {"status": 401}
+            return ({"status": 200, "id": str(user.id), "handle": user.username} if user
+                    else {"status": 503, "reason": "worker-profile-unavailable"})
         if operation == "search":
             query = request["query"]
             if not isinstance(query, str) or not 1 <= len(query) <= 500:
@@ -331,11 +409,15 @@ async def live_request(request):
         if blocked and blocked["status"] != 206:
             return blocked
         if not blocked:
-            return {"status": 403}
+            return {"status": 403, "reason": "worker-account-inactive"}
     except XClIdParseError as error:
-        return blocked or {"status": 428 if "challenge" in str(error).casefold() else 503}
+        if blocked:
+            return blocked
+        if "challenge" in str(error).casefold():
+            return {"status": 428, "reason": "upstream-verification"}
+        return {"status": 503, "reason": "upstream-response-invalid"}
     except Exception:
-        return blocked or {"status": 503}
+        return blocked or {"status": 503, "reason": "worker-request-failed"}
     return {"status": 200, "items": list(items.values())}
 
 

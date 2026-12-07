@@ -4,7 +4,7 @@
   "version": "0.1.0",
   "type": "module",
   "engines": {
-    "node": "^24.15.0"
+    "node": "^24.22.3"
   },
   "workspaces": [
     "apps/*",
@@ -16,6 +16,7 @@
     "build:web": "npm run build -w @monitor/web",
     "build:service": "esbuild apps/service/cli.ts --bundle --platform=node --format=esm --packages=external --outfile=dist/monitor.mjs",
     "desktop:package": "node scripts/package-desktop.mjs",
+    "desktop:python": "node scripts/windows-python.mjs",
     "monitor": "node dist/monitor.mjs",
     "typecheck": "tsc --noEmit && npm run typecheck -w @monitor/web",
     "lint": "eslint apps packages fixtures tests",
@@ -38,7 +39,6 @@
     "@playwright/test": "^1.56.0",
     "@types/better-sqlite3": "^7.6.0",
     "@types/node": "^24.0.0",
-    "@types/node-notifier": "^8.0.0",
     "esbuild": "^0.25.0",
     "eslint": "^9.0.0",
     "tsx": "^4.0.0",

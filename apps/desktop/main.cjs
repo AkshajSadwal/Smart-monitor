@@ -14,6 +14,8 @@ const shellData=join(profile,'desktop');
 mkdirSync(shellData,{recursive:true,mode:0o700});
 app.setPath('userData',shellData);
 const runtime=join(profile,'runtime.json');
+const installerQuit=process.platform==='win32'&&process.argv.includes('--installer-quit');
+const uninstallErase=app.isPackaged&&process.platform==='win32'&&process.argv.includes('--erase-for-uninstall');
 const startupPath=join(process.env.XDG_CONFIG_HOME||join(app.getPath('home'),'.config'),'autostart','smart-monitor.desktop');
 const servicePath=app.isPackaged?join(process.resourcesPath,'service','monitor.mjs'):resolve(__dirname,'../../dist/monitor.mjs');
 const nodeBinary=app.isPackaged?join(process.resourcesPath,'runtime',process.platform==='win32'?'node.exe':'node'):process.env.npm_node_execpath;
@@ -23,22 +25,35 @@ let worker,window,tray,stopping=false,retry,attempt=0,quitInProgress=false;
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const icon=()=>nativeImage.createFromPath(join(__dirname,'tray.png'));
 const allowX=url=>/^https:\/\/x\.com\/i\/web\/status\/\d{1,25}$/.test(url);
-const account=browserAccount(join(shellData,'x-account-identity'),result=>{
-  if(worker?.connected)worker.send({type:'browser-account-state',result});
-});
+const accountControllers=new Map();
+function accountFor(slot){
+  if(typeof slot!=='string'||!(/^[\da-f]{8}(?:-[\da-f]{4}){3}-[\da-f]{12}$/i.test(slot)||slot==='default'))return;
+  if(!accountControllers.has(slot))accountControllers.set(slot,browserAccount(join(shellData,'x-account-identity'+(slot==='default'?'':'-'+slot)),result=>{
+    if(worker?.connected)worker.send({type:'browser-account-state',slot,result});
+  },slot));
+  return accountControllers.get(slot);
+}
 
-async function control(route,method='GET',body){
+async function control(route,method='GET',body,timeout=2500){
   const {origin,token}=JSON.parse(readFileSync(runtime,'utf8'));
   if(!/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(origin)||!/^[-_\w]{43}$/.test(token))throw new Error('Invalid service runtime.');
   const result=await fetch(origin+'/api/control/'+route,{
-    method,headers:{'x-monitor-control':token,...(body===undefined?{}:{'Content-Type':'application/json'})},
-    body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(2500),
+    method,redirect:'error',headers:{'x-monitor-control':token,...(body===undefined?{}:{'Content-Type':'application/json'})},
+    body:body===undefined?undefined:JSON.stringify(body),signal:AbortSignal.timeout(timeout),
   });
   if(!result.ok)throw new Error('The service rejected the request.');
   return result.json();
 }
 async function getStatus(){
   try{return await control('status');}catch{return null;}
+}
+async function waitForWorker(){
+  const deadline=Date.now()+20_000;
+  while(!stopping&&Date.now()<deadline){
+    if(await getStatus())return;
+    await sleep(200);
+  }
+  throw new Error('The local service did not start. Quit Smart Monitor and try again.');
 }
 function showNotice(message,child){
   const send=result=>{if(child.connected)child.send({type:'notification-result',id:message.id,result});};
@@ -58,10 +73,14 @@ function showNotice(message,child){
   catch{notifications.delete(message.id);send('unavailable');}
 }
 async function ensureWorker(){
-  if(stopping||worker||await getStatus())return;
+  if(stopping||worker)return;
+  if(await getStatus()){
+    if(uninstallErase)throw new Error('Quit the running Smart Monitor service to erase its local data.');
+    return;
+  }
   if(stopping||worker)return;
   if(!existsSync(servicePath)||!nodeBinary||!existsSync(nodeBinary))throw new Error('Build the service and use the packaged launcher or the desktop npm script.');
-  const child=fork(servicePath,['serve'],{
+  const child=fork(servicePath,['serve',...(uninstallErase?['--erase-for-uninstall']:[])],{
     execPath:nodeBinary,execArgv:[],windowsHide:true,
     env:{...process.env,MONITOR_PROFILE:profile,MONITOR_WEB_ROOT:webRoot},
     stdio:['ignore','ignore','ignore','ipc'],
@@ -79,11 +98,15 @@ async function ensureWorker(){
       ['open','check','confirm','disconnect'].includes(message.action)&&typeof message.remembered==='boolean'&&
       (message.action!=='open'||typeof message.remember==='boolean')){
       const reply=result=>{if(child.connected)child.send({type:'browser-account-result',id:message.id,result});};
-      void account(message).then(reply,()=>reply(null));
+      const account=accountFor(message.slot??'default');
+      if(account)void account(message).then(result=>{if(message.action==='disconnect')accountControllers.delete(message.slot??'default');reply(result);},()=>reply(null));
+      else reply(null);
     }
     if(message?.type==='collection-credentials'&&/^[\da-f-]{36}$/i.test(message.id)&&typeof message.remembered==='boolean'){
       const reply=result=>{if(child.connected)child.send({type:'browser-account-result',id:message.id,result});};
-      void account.collectionCredentials(message.remembered).then(reply,()=>reply(null));
+      const account=accountFor(message.slot??'default');
+      if(account)void account.collectionCredentials(message.remembered).then(reply,()=>reply(null));
+      else reply(null);
     }
     if(message?.type==='activate'){
       if(typeof message.url==='string'&&allowX(message.url))void shell.openExternal(message.url);
@@ -92,7 +115,7 @@ async function ensureWorker(){
   });
   child.once('exit',()=>{
     worker=undefined;
-    if(!stopping)retry=setTimeout(()=>void ensureWorker().catch(report),Math.min(30_000,1000*2**Math.min(5,attempt++)));
+    if(!stopping&&!uninstallErase)retry=setTimeout(()=>void ensureWorker().catch(report),Math.min(30_000,1000*2**Math.min(5,attempt++)));
     void refreshTray().catch(report);
   });
 }
@@ -105,15 +128,12 @@ function report(error){
   }catch{
     // The error dialog still works when its diagnostics cannot be written.
   }
-  if(process.env.MONITOR_DESKTOP_SMOKE==='1'){console.error(message);app.exit(1);}
+  if(!app.isPackaged&&process.env.MONITOR_DESKTOP_SMOKE==='1'){console.error(message);app.exit(1);}
   else dialog.showErrorBox('Smart Monitor',message);
 }
 async function openWindow(detail={}){
   await ensureWorker();
-  for(let count=0;count<32;count++){
-    if(await getStatus())break;
-    await sleep(200);
-  }
+  await waitForWorker();
   const {url}=await control('bootstrap','POST',detail);
   const origin=new URL(url).origin;
   if(!/^http:\/\/127\.0\.0\.1:\d{1,5}$/.test(origin))throw new Error('Invalid monitor origin.');
@@ -121,9 +141,16 @@ async function openWindow(detail={}){
   if(!window){
     window=new BrowserWindow({width:1240,height:850,minWidth:320,minHeight:500,show:false,
       backgroundColor:'#0d121b',title:'Smart Monitor',icon:icon(),
-      webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false,spellcheck:false}});
+      webPreferences:{sandbox:true,contextIsolation:true,nodeIntegration:false,spellcheck:false,devTools:!app.isPackaged,
+        preload:join(__dirname,'visibility.cjs')}});
+    const dashboard=window;
+    const visibility=hidden=>dashboard.webContents.send('monitor-window-hidden',hidden);
+    for(const event of ['minimize','hide'])dashboard.on(event,()=>visibility(true));
+    for(const event of ['restore','show'])dashboard.on(event,()=>visibility(false));
+    dashboard.webContents.on('dom-ready',()=>visibility(dashboard.isMinimized()||!dashboard.isVisible()));
     window.on('closed',()=>{window=undefined;});
     window.webContents.session.setPermissionRequestHandler((_content,_permission,respond)=>respond(false));
+    window.webContents.session.setPermissionCheckHandler(()=>false);
     window.webContents.on('will-navigate',(event,target)=>{
       if(new URL(target).origin===origin)return;
       event.preventDefault();
@@ -149,7 +176,8 @@ async function openWindow(detail={}){
   }
 }
 function loginEnabled(){
-  return process.platform==='linux'?existsSync(startupPath):app.getLoginItemSettings().openAtLogin;
+  return process.platform==='linux'?existsSync(startupPath):
+    app.getLoginItemSettings(process.platform==='win32'?{args:['--background']}:{}).openAtLogin;
 }
 function setLogin(enabled){
   if(process.platform!=='linux'){
@@ -167,7 +195,10 @@ async function stopWorker(){
   if(!child)return;
   const exited=new Promise(resolve=>child.once('exit',resolve));
   if(child.connected)child.send({type:'shutdown'});
-  if(await Promise.race([exited.then(()=>false),sleep(7000).then(()=>true)]))child.kill();
+  if(await Promise.race([exited.then(()=>false),sleep(7000).then(()=>true)])){
+    child.kill();
+    await Promise.race([exited,sleep(2000)]);
+  }
 }
 const canUpdate=()=>app.isPackaged&&process.platform!=='linux'&&existsSync(join(process.resourcesPath,'app-update.yml'));
 async function checkUpdates(){
@@ -198,9 +229,13 @@ async function refreshTray(){
     {label:'Quit Smart Monitor',click:()=>app.quit()},
   ]));
 }
-if(!app.requestSingleInstanceLock())app.quit();
+if(!app.requestSingleInstanceLock())app.exit(uninstallErase?1:0);
+else if(installerQuit)app.exit(0);
 else {
-  app.on('second-instance',()=>void openWindow().catch(report));
+  app.on('second-instance',(_event,args)=>{
+    if(args.includes('--installer-quit'))app.quit();
+    else if(!uninstallErase)void openWindow().catch(report);
+  });
   app.on('activate',()=>void openWindow().catch(report));
   app.on('window-all-closed',()=>{});
   app.on('before-quit',event=>{
@@ -209,6 +244,19 @@ else {
     void stopWorker().finally(()=>app.quit());
   });
   void app.whenReady().then(async()=>{
+    if(uninstallErase){
+      try{
+        await ensureWorker();
+        await waitForWorker();
+        await control('erase-for-uninstall','POST',{confirm:true},90_000);
+        await stopWorker();
+        app.exit(0);
+      }catch{
+        await stopWorker();
+        app.exit(1);
+      }
+      return;
+    }
     tray=new Tray(icon().resize({width:22,height:22}));
     tray.setToolTip('Smart Monitor');
     tray.on('double-click',()=>void openWindow().catch(report));

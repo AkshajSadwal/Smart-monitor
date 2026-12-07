@@ -1,31 +1,32 @@
+# Dependencies, runtimes, and build output
 node_modules/
-.next/
-out/
-dist/
-*.tsbuildinfo
-next-env.d.ts
 .local/
-test-results/
-playwright-report/
-release/
-operator-secrets/
-.env*
-# Dependencies
-node_modules/
-
-# Next.js
+.venv/
+venv/
+env/
+__pycache__/
+*.py[cod]
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
 .next/
+.turbo/
 .vercel/
+.cache/
+.electron-cache/
+.electron-builder-cache/
+python-downloads/
+python-runtime*/
+node-runtime/
+next-env.d.ts
 next-env.d.ts.bak
-
-# Compiled output
+*.tsbuildinfo
 dist/
 build/
 out/
 release/
-*.tsbuildinfo
-
-# Electron installers
+releases/
 *.exe
 *.msi
 *.dmg
@@ -34,52 +35,89 @@ release/
 *.rpm
 *.blockmap
 *.asar
+*.zip
+*.7z
+*.tar
+*.tgz
+*.tar.gz
+*.tar.xz
+*.whl
 
-# Local databases
-*.sqlite
-*.sqlite-*
-*.db
-*.db-*
-*.db3
-*.sqlite.migration-*
-/docs.zip
-/tree.zip
-
-# Credentials and secrets
+# Credentials, browser sessions, and private local profiles
 .env
 .env.*
 !.env.example
 !.env.*.example
+.npmrc.local
+pip.local.ini
+operator-secrets/
+secrets/
 *.pem
 *.key
 *.p12
 *.pfx
+*.jks
 *.hex
+runtime.json
+runtime.json.*
+launcher-*.html
+x-account-identity*
+browser-profile-*/
+browser-profiles/
+user-data/
+profiles/
+Partitions/
+Network/
+Local Storage/
+Session Storage/
+IndexedDB/
+Service Worker/
+Crashpad/
+Cookies*
+Login Data*
+Local State
+Web Data*
+*.sqlite*
+*.db
+*.db-*
+*.db3*
+backups/
+/data/
+/exports/
+/imports/
+*.jsonl
+*.ndjson
+!fixtures/**/*.jsonl
+!fixtures/**/*.ndjson
+*.backup
+*.bak
+*.dump
+*.dmp
+twscrape_parse_error_*.txt
+*-local.json
+*.local.json
 
-# Logs and temporary files
+# Local logs, diagnostic output, and test artifacts
 *.log
-logs/
 *.pid
+logs/
 tmp/
 temp/
-.cache/
-.turbo/
-
-# Testing artifacts
 coverage/
 test-results/
 playwright-report/
 blob-report/
+playwright/.cache/
 
-# Editor and OS files
+# Local tooling and editor state
+AGENT.md
+AGENTS.md
+CLAUDE.md
+CODEX.md
+.agents/
+.claude/
+.codex/
+.vscode/
+.idea/
 .DS_Store
 Thumbs.db
-.vscode/*
-!.vscode/extensions.json
-
-# Local browser profiles
-browser-profile-*/
-browser-profiles/
-playwright/.cache/
-**/Network/Cookies*
-**/Login Data*

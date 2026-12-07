@@ -2,8 +2,8 @@ import {type Candidate, unknownMetrics} from '../packages/contracts/index';
 
 const timeline = [
   {id:'demo-01',handle:'devjournal',name:'Dev Journal',body:'SQLite preview is out for testing. The query planner changes are worth a look.',likes:20,age:120},
-  {id:'demo-02',handle:'buildnotes',name:'Build Notes',body:'SQLite ships a smaller test build for embedded tools. Early feedback is welcome.',likes:null,age:null},
-  {id:'demo-03',handle:'releasewatch',name:'Release Watch',body:'SQLite release candidate is ready. Maintainers are reviewing changes to the WAL checkpoint path.',likes:null,age:null},
+  {id:'demo-02',handle:'buildnotes',name:'Build Notes',body:'SQLite ships a smaller test build for embedded tools. Early feedback is welcome.',likes:null,age:68},
+  {id:'demo-03',handle:'releasewatch',name:'Release Watch',body:'SQLite release candidate is ready. Maintainers are reviewing changes to the WAL checkpoint path.',likes:null,age:24},
   {id:'demo-04',handle:'opentools',name:'Open Tools',body:'SQLite release candidate hiring thread for maintainers.',likes:null,age:8},
   {id:'demo-05',handle:'devjournal',name:'Dev Journal',body:'SQLite preview follow-up covers indexing and query tracing.',likes:20,age:120},
   {id:'demo-06',handle:'runtimeweekly',name:'Runtime Weekly',body:'Node.js release notes cover the built-in test runner and startup performance. #JavaScript',likes:55,age:28},

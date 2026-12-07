@@ -1,16 +1,17 @@
 import {randomUUID} from 'node:crypto';
 import {z} from 'zod';
-import {browserAccountSchema,type BrowserAccount,type BrowserAction} from '../../packages/contracts/index';
+import {accountSlot,browserAccountSchema,type BrowserAccount,type BrowserAction} from '../../packages/contracts/index';
 import {ApiError} from './api';
+import {browserHandoffReason} from './collection-diagnostics';
 import type {Notify} from './notifier';
 
-type Message={type?:string;id?:string;result?:unknown};
+type Message={type?:string;id?:string;slot?:string;result?:unknown};
 const credentialReply=z.discriminatedUnion('status',[
   z.strictObject({status:z.literal('Connected'),handle:z.string().regex(/^[A-Za-z0-9_]{1,15}$/),
     fingerprint:z.string().regex(/^[a-f0-9]{64}$/),expiresAt:z.number().int().positive(),
     authToken:z.string().regex(/^[!-~]{1,1024}$/),csrfToken:z.string().regex(/^[!-~]{1,1024}$/)}),
   z.strictObject({status:z.enum(['Disconnected','Check required','Profile confirmation required','Authentication required',
-    'Verification required','Session expired','Restricted','Rate limited','Temporarily unavailable'])}),
+    'Verification required','Session expired','Restricted','Rate limited','Temporarily unavailable']),reason:browserHandoffReason.optional()}),
 ]);
 export type CollectionCredentials=z.infer<typeof credentialReply>;
 type Parent = {
@@ -27,12 +28,13 @@ export function desktopBridge() {
   const pending=new Map<string,{result:(state:'submitted'|'unavailable')=>void;click?:()=>void}>();
   const accountRequests=new Map<string,(result:unknown)=>void>();
   let onStop=()=>{};
-  let onAccount:((state:BrowserAccount)=>void)|undefined;
+  let onAccount:((state:BrowserAccount,slot:string)=>void)|undefined;
   transport.on('message',({data})=>{
     if(data?.type==='shutdown'){onStop();return;}
     if(data?.type==='browser-account-state'){
       const state=browserAccountSchema.safeParse(data.result);
-      if(state.success)onAccount?.(state.data);
+      const slot=accountSlot.safeParse(data.slot??'default');
+      if(state.success&&slot.success)onAccount?.(state.data,slot.data);
       return;
     }
     if(!data?.id)return;
@@ -73,9 +75,9 @@ export function desktopBridge() {
     catch {cleanup();reject(failed());}
   });
 
-  const account=(action:BrowserAction,remembered:boolean)=>(accountRequest({type:'browser-account',...action,remembered},browserAccountSchema));
-  const collectionCredentials=(remembered:boolean,signal:AbortSignal)=>accountRequest({type:'collection-credentials',remembered},credentialReply,signal);
+  const account=(action:BrowserAction,remembered:boolean,slot='default')=>(accountRequest({type:'browser-account',...action,remembered,slot},browserAccountSchema));
+  const collectionCredentials=(remembered:boolean,signal:AbortSignal,slot='default')=>accountRequest({type:'collection-credentials',remembered,slot},credentialReply,signal);
 
-  return {notify,account,collectionCredentials,onBrowserAccount:(listen:(state:BrowserAccount)=>void)=>{onAccount=listen;},
+  return {notify,account,collectionCredentials,onBrowserAccount:(listen:(state:BrowserAccount,slot:string)=>void)=>{onAccount=listen;},
     onShutdown:(stop:()=>void)=>{onStop=stop;},send:(message:unknown)=>transport.postMessage(message)};
 }

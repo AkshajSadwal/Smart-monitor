@@ -1,19 +1,22 @@
 import Fastify,{type FastifyRequest} from 'fastify';
 import staticFiles from '@fastify/static';
-import { existsSync } from 'node:fs';
-import { randomBytes,timingSafeEqual } from 'node:crypto';
+import { existsSync,readFileSync,readdirSync } from 'node:fs';
+import { join } from 'node:path';
+import { createHash,randomBytes,timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { browserActionSchema,collectorSchema,feedbackSchema,historyCollectorSchema,kindSchema,namespaceSchema,preferencesSchema,settingsSchema,unknownMetrics,watchlist,X_MIN_POLL_SECONDS,type BrowserAccount,type BrowserAction,type Candidate,type Post,type SourceInfo } from '../../packages/contracts/index';
-import { localTime,scorePost } from './rank';
+import { accountSlot,browserActionSchema,collectorSchema,feedbackSchema,freshnessCutoff,historyCollectorSchema,isFresh,kindSchema,metricsSchema,namespaceSchema,preferencesSchema,settingsSchema,unknownMetrics,watchlist,X_MIN_POLL_SECONDS,type BrowserAccount,type BrowserAction,type Candidate,type Post,type SourceInfo,type WatchlistPreview } from '../../packages/contracts/index';
+import { freshnessFilter,localTime,scorePost } from './rank';
 import { hash,postSelect,type PostRow } from './storage';
 import type { Monitor } from './monitor';
 import type {WebsiteSession} from './website-session';
+import type {LocalAccounts} from './local-accounts';
 import type {TwscrapeWorker} from './twscrape-worker';
 import {selectedPost,importedPosts} from './manual-posts';
+import {assessQuality} from './quality';
 
 const nonce=()=>randomBytes(32).toString('base64url');
 const sessionLife=2*60*60_000;
-type Session={csrf:string;expires:number;erase?:{nonce:string;expires:number}};
+type Session={csrf:string;view:string;expires:number;erase?:{nonce:string;expires:number}};
 export class ApiError extends Error {
   constructor(readonly statusCode:number,readonly code:string,message:string) {super(message);}
 }
@@ -22,16 +25,27 @@ const denied=()=>new ApiError(403,'FORBIDDEN','This local request is forbidden.'
 const choice=z.strictObject({id:collectorSchema});
 const itemParams=z.strictObject({id:z.string().regex(/^[\w-]{1,100}$/),namespace:namespaceSchema});
 const idParam=z.strictObject({id:z.uuid()});
+function freshSql(post:string,now:number,defaultCutoff:number|null){
+  const cutoff=`CASE json_extract(w.rule_json,'$.freshness.mode') WHEN 'none' THEN NULL
+    WHEN 'after' THEN json_extract(w.rule_json,'$.freshness.at')
+    WHEN 'duration' THEN max(0,${now}-1000*json_extract(w.rule_json,'$.freshness.seconds')) ELSE ${defaultCutoff??'NULL'} END`;
+  return `((${cutoff}) IS NULL OR ${post}.created_at BETWEEN (${cutoff}) AND ${now+60_000})`;
+}
 
 export function createApi(monitor:Monitor,options:{
   webRoot?:string;profile:string;controlToken:string;stop:()=>void;
+  browserLauncher?:(url:string)=>string;
   browserAccount?:(action:BrowserAction)=>Promise<BrowserAccount>;
   website?:WebsiteSession;
+  accounts?:LocalAccounts;
+  collectionPermission?:(enabled:boolean)=>void;
   twscrape?:Pick<TwscrapeWorker,'status'|'normalize'>;
   cleanupRetiredCredentials?:()=>Promise<void>;
   erase:()=>Promise<void>;
+  eraseForUninstall?:boolean;
 }) {
   const {store}=monitor;
+  const website=options.accounts??options.website;
   const savedBrowser=store.value<{persistent:boolean}|null>('session:browser',null);
   let browserState:BrowserAccount=savedBrowser?.persistent?{status:'Check required',persistent:true}:{status:'Disconnected',persistent:false};
   // Only the desktop keeps the session-bound identity on disk.
@@ -44,6 +58,16 @@ export function createApi(monitor:Monitor,options:{
     monitor.signal('source.changed');
   }
   const api=Fastify({logger:false,bodyLimit:65536,forceCloseConnections:true});
+  const scripts=new Set<string>(["'self'"]);
+  if(options.webRoot&&existsSync(options.webRoot)){
+    for(const file of readdirSync(options.webRoot,{recursive:true,encoding:'utf8'})){
+      if(!file.endsWith('.html'))continue;
+      const html=readFileSync(join(options.webRoot,file),'utf8');
+      for(const [,body] of html.matchAll(/<script(?:\s[^>]*)?>([\s\S]*?)<\/script>/g))
+        if(body)scripts.add(`'sha256-${createHash('sha256').update(body).digest('base64')}'`);
+    }
+  }
+  const policy=`default-src 'self'; script-src ${[...scripts].join(' ')}; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'`;
   let origin='';
   const bootstrap=new Map<string,number>();
   const sessions=new Map<string,Session>();
@@ -68,10 +92,10 @@ export function createApi(monitor:Monitor,options:{
     if (!origin || req.headers.host!==new URL(origin).host) throw denied();
     const originHeader=req.headers.origin;
     if (originHeader && originHeader!==origin) throw denied();
-    const path=req.url.split('?')[0];
+    const path=req.routeOptions.url??'';
     const writes=!['GET','HEAD','OPTIONS'].includes(req.method);
     res.header('Referrer-Policy','no-referrer').header('X-Content-Type-Options','nosniff').header('X-Frame-Options','DENY');
-    res.header('Content-Security-Policy',"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'");
+    res.header('Content-Security-Policy',policy);
     if (!path.startsWith('/api/')) return;
     res.header('Cache-Control','no-store');
     if (path.startsWith('/api/control/')) {
@@ -81,6 +105,7 @@ export function createApi(monitor:Monitor,options:{
       return;
     }
     if (writes && originHeader!==origin) throw denied();
+    if (['same-site','cross-site'].includes(String(req.headers['sec-fetch-site']))) throw denied();
     if (path==='/api/v1/health' || (path==='/api/v1/session' && req.method==='POST')) return;
     const cookie=req.headers.cookie?.split(/;\s*/).find(entry=>entry.startsWith(cookieName+'='))?.slice(cookieName.length+1);
     const session=cookie?sessions.get(cookie):undefined;
@@ -88,7 +113,9 @@ export function createApi(monitor:Monitor,options:{
       if (cookie) sessions.delete(cookie);
       throw new ApiError(401,'SESSION_REQUIRED','Open Smart Monitor from the local launcher.');
     }
-    if (writes && req.headers['x-monitor-csrf']!==session.csrf) throw denied();
+    // Loopback cookies are shared across ports. Bind private reads and writes to the UI origin too.
+    const viewOnly=req.method==='GET'&&(path==='/api/v1/events'||path==='/api/v1/embed/x/:id');
+    if(req.headers['x-monitor-csrf']!==session.csrf&&!(viewOnly&&(req.query as {view?:string}).view===session.view))throw denied();
     session.expires=Date.now()+sessionLife;
     attached.set(req,session);
   });
@@ -108,15 +135,25 @@ export function createApi(monitor:Monitor,options:{
   api.get('/api/v1/health',()=>({ok:true,protocol:1}));
   api.get('/api/control/status',()=>monitor.status);
   api.post('/api/control/stop',(_req,res)=>{setTimeout(options.stop,20);return res.status(202).send({stopping:true});});
+  if(options.eraseForUninstall)api.post('/api/control/erase-for-uninstall',async req=>{
+    z.strictObject({confirm:z.literal(true)}).parse(req.body);
+    await options.erase();
+    return {erased:true};
+  });
   api.post('/api/control/pause',req=>monitor.pause(z.strictObject({paused:z.boolean()}).parse(req.body).paused));
   api.post('/api/control/bootstrap',req=>{
-    const {post,source}=z.strictObject({post:z.string().regex(/^[\w-]{1,100}$/).optional(),source:namespaceSchema.optional()}).parse(req.body??{});
+    const {post,source,external}=z.strictObject({post:z.string().regex(/^[\w-]{1,100}$/).optional(),source:namespaceSchema.optional(),external:z.literal(true).optional()}).parse(req.body??{});
     const fragment=nonce(),now=Date.now();
     for (const [key,expires] of bootstrap) if (expires<now) bootstrap.delete(key);
     for (const [key,session] of sessions) if (session.expires<now) sessions.delete(key);
     bootstrap.set(fragment,now+60_000);
     const path=post?`/feed/?post=${encodeURIComponent(post)}&source=${source??'mock'}`:'/';
-    return {url:`${origin}${path}#open=${fragment}`};
+    const url=`${origin}${path}#open=${fragment}`;
+    if(external){
+      if(!options.browserLauncher)throw missing();
+      return {url:options.browserLauncher(url)};
+    }
+    return {url};
   });
   api.post('/api/control/cleanup-retired-credentials',async req=>{
     z.strictObject({confirm:z.literal(true)}).parse(req.body);
@@ -135,21 +172,28 @@ export function createApi(monitor:Monitor,options:{
     const expires=bootstrap.get(key);
     bootstrap.delete(key);
     if (!expires || expires<Date.now()) throw denied();
-    const id=nonce(),csrf=nonce();
-    sessions.set(id,{csrf,expires:Date.now()+sessionLife});
+    const previous=req.headers.cookie?.split(/;\s*/).find(entry=>entry.startsWith(cookieName+'='))?.slice(cookieName.length+1);
+    const existing=previous?sessions.get(previous):undefined;
+    const reuse=existing&&existing.expires>Date.now();
+    const id=reuse?previous!:nonce(),csrf=reuse?existing.csrf:nonce(),view=reuse?existing.view:nonce();
+    if(reuse)existing.expires=Date.now()+sessionLife;
+    else sessions.set(id,{csrf,view,expires:Date.now()+sessionLife});
     res.header('Set-Cookie',`${cookieName}=${id}; HttpOnly; SameSite=Strict; Path=/api/; Max-Age=7200`);
-    return {csrf};
+    return {csrf,view};
   });
-  api.get('/api/v1/session',req=>({csrf:attached.get(req)!.csrf}));
+  api.get('/api/v1/session',req=>({view:attached.get(req)!.view}));
   api.get('/api/v1/monitor',()=>monitor.status);
   api.put('/api/v1/monitor',req=>monitor.pause(z.strictObject({paused:z.boolean()}).parse(req.body).paused));
   api.get('/api/v1/overview',()=>{
     const {source}=monitor.status;
-    const day=localTime(monitor.clock(),store.settings.quiet.zone).day;
+    const now=monitor.clock(),settings=store.settings;
+    const day=localTime(now,settings.quiet.zone).day;
     const rows=store.all<{first_seen_at:number;priority:number}>(`SELECT p.first_seen_at,max(w.enabled=1 AND s.score>=json_extract(w.rule_json,'$.immediate')) priority
       FROM posts p JOIN scores s ON s.namespace=p.namespace AND s.post_id=p.id JOIN watchlists w ON w.id=s.list_id
-      WHERE EXISTS(SELECT 1 FROM post_sources o WHERE o.namespace=p.namespace AND o.post_id=p.id AND o.collector=?) AND p.first_seen_at>=? GROUP BY p.namespace,p.id`,source,monitor.clock()-26*3600_000)
-      .filter(row=>localTime(row.first_seen_at,store.settings.quiet.zone).day===day);
+      WHERE EXISTS(SELECT 1 FROM post_sources o WHERE o.namespace=p.namespace AND o.post_id=p.id AND o.collector=?) AND p.first_seen_at>=?
+      AND w.enabled=1 AND json_extract(s.explanation,'$.quality.filtered') IS NULL AND ${freshSql('p',now,freshnessCutoff(settings.freshness,now))}
+      GROUP BY p.namespace,p.id`,source,now-26*3600_000)
+      .filter(row=>localTime(row.first_seen_at,settings.quiet.zone).day===day);
     return {today:rows.length,priority:rows.filter(row=>row.priority).length,lists:store.lists.filter(l=>l.enabled).length,
       unread:store.count('SELECT count(*) n FROM notifications WHERE collector=? AND read_at IS NULL',source),status:monitor.status};
   });
@@ -171,7 +215,9 @@ export function createApi(monitor:Monitor,options:{
   api.get('/api/v1/watchlists/:id',currentList);
   api.post('/api/v1/watchlists',(req,res)=>{
     if (store.lists.length>=100) throw new ApiError(409,'LIST_LIMIT','The profile already has 100 watchlists.');
-    const saved=store.saveList(watchlist.parse(req.body),monitor.clock());
+    const rule=watchlist.parse(req.body);
+    if(rule.accountSlot&&!store.localAccounts.some(row=>row.id===rule.accountSlot))throw new ApiError(400,'ACCOUNT_NOT_FOUND','Choose a saved X account.');
+    const saved=store.saveList(rule,monitor.clock());
     listChanged();
     return res.status(201).send(saved);
   });
@@ -180,8 +226,15 @@ export function createApi(monitor:Monitor,options:{
     revision(req,previous.revision);
     const rule=Object.fromEntries(Object.entries(previous).filter(([key])=>!['id','revision','createdAt','updatedAt','matches'].includes(key)));
     const patch=z.record(z.string(),z.unknown()).parse(req.body);
+    const choosingAccount='accountSlot' in patch;
+    for(const key of ['accountSlot','freshness','quality','intent','customIntentTerms','dailyAlertCap','authorCooldownSeconds'])if(patch[key]===null){delete patch[key];delete rule[key];}
+    const nextRule=watchlist.parse({...rule,...patch});
+    if(nextRule.accountSlot&&!store.localAccounts.some(row=>row.id===nextRule.accountSlot))
+      throw new ApiError(400,'ACCOUNT_NOT_FOUND','Choose a saved X account.');
     const saved=store.db.transaction(()=>{
-      const updated=store.saveList(watchlist.parse({...rule,...patch}),monitor.clock(),previous);
+      const updated=store.saveList(nextRule,monitor.clock(),previous);
+      if(choosingAccount&&(nextRule.accountSlot||store.localAccounts.some(row=>row.id==='default')))
+        store.run('DELETE FROM settings WHERE key=?','account-unassigned:'+updated.id);
       monitor.rerankStored(updated.id);
       return updated;
     })();
@@ -196,16 +249,37 @@ export function createApi(monitor:Monitor,options:{
     listChanged();
     return res.status(204).send();
   });
-  api.post('/api/v1/watchlists/preview',req=>{
-    const {rule,sample}=z.strictObject({rule:watchlist,sample:z.strictObject({text:z.string().min(1).max(5000),language:z.string().max(50).nullable().default('en'),handle:z.string().max(30).nullable().default(null)})}).parse(req.body);
-    const post:Candidate={id:'preview',canonicalId:'preview',namespace:'mock',text:sample.text,language:sample.language,handle:sample.handle,
-      authorId:null,displayName:null,createdAt:null,kind:'original',metrics:unknownMetrics,observedAt:monitor.clock(),observation:'preview'};
-    return scorePost(post,rule,store.settings);
+  api.post('/api/v1/watchlists/preview',(req):WatchlistPreview=>{
+    const {rule,sample}=z.strictObject({rule:watchlist,sample:z.strictObject({text:z.string().trim().min(1).max(5000),
+      language:z.string().max(50).nullable().default('en'),handle:z.string().max(30).nullable().default(null),
+      ageMinutes:z.number().finite().nonnegative().max(5256000).optional(),metrics:metricsSchema.partial().default({})})}).parse(req.body);
+    const now=monitor.clock(),settings=store.settings;
+    const metrics={...unknownMetrics,...sample.metrics};
+    const post:Candidate={id:'preview',canonicalId:'preview',namespace:'x',text:sample.text,language:sample.language,handle:sample.handle,
+      authorId:null,displayName:null,createdAt:sample.ageMinutes===undefined?null:now-sample.ageMinutes*60_000,
+      kind:'original',metrics,observedAt:now,observation:'preview'};
+    const freshness=post.createdAt===null?undefined:freshnessFilter(post,rule,settings,now);
+    const policy=rule.quality??settings.quality;
+    const {result,reason,keywords,intent}=scorePost(post,rule,settings,{
+      quality:freshness?undefined:intent=>assessQuality(undefined,post,policy,now,{},intent),
+    });
+    const content=result?.quality??assessQuality(undefined,post,policy,now,{},intent)?.quality;
+    const filters=[...new Set([reason,freshness,intent.status==='match'?undefined:intent.reason,freshness?undefined:content?.filtered]
+      .filter(value=>value!=null))];
+    const classification=result?.classification;
+    if(!filters.length&&classification==='silent')filters.push('Below the standard notification threshold');
+    return {result,reason,keywords,intent,contentQuality:content?.score??null,filters,metrics,warnings:content?.warnings??[],
+      notification:!filters.length&&(classification==='standard'||classification==='immediate')?classification:'ineligible',
+      unavailable:[...(post.createdAt===null?['Publication age and date filtering']:[]),
+        ...(Object.values(metrics).some(value=>value===null)?['Unentered engagement counts']:[]),
+        'Measured engagement growth and author-relative popularity','Author history, duplicate history, and account relationships',
+        'Delivery limits, cooldowns, and quiet hours'],
+    };
   });
   api.get('/api/v1/posts',req=>{
     const query=z.strictObject({q:z.string().max(200).default(''),source:namespaceSchema.optional(),collector:historyCollectorSchema.optional(),listId:z.uuid().optional(),
       priority:z.enum(['silent','standard','immediate','delayed']).optional(),kind:kindSchema.optional(),sort:z.enum(['recent','score']).default('recent'),
-      limit:z.coerce.number().int().min(1).max(100).default(30),cursor:z.string().max(500).optional()}).parse(req.query);
+      visibility:z.enum(['visible','filtered']).default('visible'),limit:z.coerce.number().int().min(1).max(100).default(30),cursor:z.string().max(500).optional()}).parse(req.query);
     const collector=query.collector??(query.source?undefined:store.active.id);
     const key=hash(JSON.stringify({...query,collector,cursor:undefined,limit:undefined})).slice(0,24);
     const checks:string[]=[],values:unknown[]=[];
@@ -220,9 +294,38 @@ export function createApi(monitor:Monitor,options:{
     if (query.listId) {matchChecks.push('s.list_id=?');values.push(query.listId);}
     if (query.priority) {matchChecks.push("json_extract(s.explanation,'$.classification')=?");values.push(query.priority);}
     const matches=`EXISTS(SELECT 1 FROM scores s WHERE ${matchChecks.join(' AND ')})`;
+    const now=monitor.clock(),settings=store.settings,lists=store.lists.filter(list=>list.enabled);
+    // This expression reads the effective policy at request time, so ageing never depends on a new collection.
+    const defaultCutoff=freshnessCutoff(settings.freshness,now);
+    const eligible=`EXISTS(SELECT 1 FROM scores s JOIN watchlists w ON w.id=s.list_id AND w.enabled=1 WHERE ${matchChecks.join(' AND ')}
+      AND ${freshSql('p',now,defaultCutoff)} AND json_extract(s.explanation,'$.quality.filtered') IS NULL)`;
+    const duplicateParameters=[...(query.listId?[query.listId]:[]),...(collector?[collector]:[])];
+    const duplicate=`EXISTS(SELECT 1 FROM post_quality q JOIN post_quality other ON other.namespace=q.namespace AND other.group_key=q.group_key
+      JOIN posts peer ON peer.namespace=other.namespace AND peer.id=other.post_id
+      JOIN scores ranked ON ranked.namespace=peer.namespace AND ranked.post_id=peer.id
+      JOIN scores own ON own.namespace=q.namespace AND own.post_id=q.post_id AND own.list_id=ranked.list_id
+      JOIN watchlists w ON w.id=own.list_id AND w.enabled=1
+      WHERE q.namespace=p.namespace AND q.post_id=p.id AND peer.id<>p.id
+      ${query.listId?'AND own.list_id=?':''}
+      ${collector?'AND EXISTS(SELECT 1 FROM post_sources h WHERE h.namespace=peer.namespace AND h.post_id=peer.id AND h.collector=?)':''}
+      AND json_extract(ranked.explanation,'$.quality.filtered') IS NULL AND json_extract(own.explanation,'$.quality.group') IS NOT NULL
+      AND ${freshSql('peer',now,defaultCutoff)} AND ${freshSql('p',now,defaultCutoff)} AND json_extract(own.explanation,'$.quality.restored') IS NOT 1
+      AND (ranked.score>own.score OR ranked.score=own.score AND (peer.first_seen_at,peer.id)<(p.first_seen_at,p.id)))`;
     const supplemental=collector==='manual'?'1':collector==='hosted'?
       "p.namespace='x' AND p.text IS NULL":null;
-    checks.push(supplemental&&!query.listId&&!query.priority?`(${matches} OR (${supplemental}))`:matches);
+    if(query.visibility==='filtered'){
+      checks.push(matches,`(NOT (${eligible}) OR ${duplicate})`);
+      if(query.listId)values.push(query.listId);
+      if(query.priority)values.push(query.priority);
+      values.push(...duplicateParameters);
+    }else if(supplemental&&!query.listId&&!query.priority){
+      checks.push(`(${eligible} OR ((${supplemental}) AND NOT (${matches}) AND (p.created_at IS NULL OR ${defaultCutoff===null?'1':`p.created_at BETWEEN ${defaultCutoff} AND ${now+60_000}`})) OR
+        (${collector==='manual'?1:0} AND p.created_at IS NULL AND NOT EXISTS(SELECT 1 FROM scores m WHERE m.namespace=p.namespace AND m.post_id=p.id AND json_extract(m.explanation,'$.quality.filtered') NOT IN ('Published time unavailable'))))`);
+    }else checks.push(eligible);
+    if(query.visibility==='visible'&&collector!=='manual'){
+      checks.push(`NOT (${duplicate})`);
+      values.push(...duplicateParameters);
+    }
     const sort=query.sort==='score'?'coalesce((SELECT max(score) FROM scores ss WHERE ss.namespace=p.namespace AND ss.post_id=p.id),-1)':'coalesce(p.created_at,p.first_seen_at)';
     if (query.cursor) {
       let cursor: {key:string;value:number;id:string};
@@ -232,8 +335,21 @@ export function createApi(monitor:Monitor,options:{
     }
     const rows=store.all<PostRow & {sort_value:number}>(`${postSelect.replace('SELECT p.*,','SELECT p.*,'+sort+' AS sort_value,')} WHERE ${checks.join(' AND ')} ORDER BY sort_value DESC,p.id DESC LIMIT ?`,...values,query.limit+1);
     const page=rows.slice(0,query.limit),last=page.at(-1);
-    const now=monitor.clock();
-    return {items:page.map(row=>store.post(row,false,now)),cursor:rows.length>query.limit&&last?Buffer.from(JSON.stringify({key,value:last.sort_value,id:last.id})).toString('base64url'):null};
+    return {items:page.map(row=>{
+      const post=store.post(row,false,now);
+      const scoped=post.matches.filter(match=>(!query.listId||query.listId===match.listId)&&
+        (!query.priority||query.priority===match.classification));
+      const active=scoped.filter(match=>lists.some(list=>list.id===match.listId));
+      const fresh=active.filter(match=>isFresh(row.created_at,lists.find(list=>list.id===match.listId)?.freshness??settings.freshness,now));
+      if(query.visibility==='filtered'){
+        post.matches=fresh.length?fresh:scoped;
+        if(!active.length)post.filteredReason='Matching watchlist is paused';
+        else if(!fresh.length)post.filteredReason=row.created_at===null?'Published time unavailable':
+          row.created_at>now+60_000?'Publication time is in the future':'Older than your selected date limit';
+        else post.filteredReason=fresh.some(match=>!match.quality?.filtered)?'Similar opportunity grouped in the feed':fresh[0].quality?.filtered;
+      }else if(collector!=='manual')post.matches=fresh.filter(match=>!match.quality?.filtered);
+      return post;
+    }),cursor:rows.length>query.limit&&last?Buffer.from(JSON.stringify({key,value:last.sort_value,id:last.id})).toString('base64url'):null};
   });
   function saveManualPosts(posts:(Candidate&{media?:Post['media']|null})[],kind:'user-shared'|'manual-import',now:number){
     const lists=store.lists.filter(list=>list.enabled);
@@ -310,17 +426,28 @@ export function createApi(monitor:Monitor,options:{
     const saved=store.row(namespace,id);
     if(!saved)throw missing();
     store.run('INSERT INTO feedback VALUES (?,?,?,?,?) ON CONFLICT(namespace,post_id) DO UPDATE SET rating=excluded.rating,favorite=excluded.favorite,updated_at=excluded.updated_at',namespace,id,input.rating,+input.favorite,monitor.clock());
+    if(input.rating&&input.rating!=='useful')store.run('DELETE FROM quality_overrides WHERE namespace=? AND post_id=?',namespace,id);
     monitor.rerank(namespace,id,saved.author_id);
     monitor.signal('posts.changed');
     return input;
   });
-  api.get('/api/v1/authors/preferences',()=>store.all<{namespace:string;author_id:string;muted:number;favorite:number;handle:string|null}>(
-    'SELECT f.*,a.handle FROM author_preferences f LEFT JOIN authors a ON f.namespace=a.namespace AND f.author_id=a.id WHERE f.muted=1 OR f.favorite=1')
-    .map(row=>({namespace:row.namespace,id:row.author_id,handle:row.namespace==='mock'?row.handle:null,muted:!!row.muted,favorite:!!row.favorite})));
+  api.put('/api/v1/posts/:namespace/:id/restore',req=>{
+    const {namespace,id}=itemParams.parse(req.params),restored=z.strictObject({restored:z.boolean()}).parse(req.body).restored;
+    if(!store.row(namespace,id))throw missing();
+    if(restored)store.run('INSERT OR IGNORE INTO quality_overrides VALUES (?,?)',namespace,id);
+    else store.run('DELETE FROM quality_overrides WHERE namespace=? AND post_id=?',namespace,id);
+    monitor.rerank(namespace,id,null);
+    monitor.signal('posts.changed','overview.changed');
+    return {restored};
+  });
+  api.get('/api/v1/authors/preferences',()=>store.all<{namespace:string;author_id:string;muted:number;favorite:number;trusted:number;handle:string|null}>(
+    'SELECT f.*,a.handle FROM author_preferences f LEFT JOIN authors a ON f.namespace=a.namespace AND f.author_id=a.id WHERE f.muted=1 OR f.favorite=1 OR f.trusted=1')
+    .map(row=>({namespace:row.namespace,id:row.author_id,handle:row.handle,muted:!!row.muted,favorite:!!row.favorite,trusted:!!row.trusted})));
   api.put('/api/v1/authors/:namespace/:id/preferences',req=>{
     const {namespace,id}=itemParams.parse(req.params), prefs=preferencesSchema.parse(req.body);
     store.db.transaction(()=>{
-      store.run('INSERT INTO author_preferences VALUES (?,?,?,?,?) ON CONFLICT(namespace,author_id) DO UPDATE SET muted=excluded.muted,favorite=excluded.favorite,updated_at=excluded.updated_at',namespace,id,+prefs.muted,+prefs.favorite,monitor.clock());
+      store.run('INSERT INTO author_preferences(namespace,author_id,muted,favorite,updated_at,trusted) VALUES (?,?,?,?,?,?) ON CONFLICT(namespace,author_id) DO UPDATE SET muted=excluded.muted,favorite=excluded.favorite,updated_at=excluded.updated_at,trusted=coalesce(?,author_preferences.trusted)',
+        namespace,id,+prefs.muted,+prefs.favorite,monitor.clock(),+(prefs.trusted??false),prefs.trusted===undefined?null:+prefs.trusted);
       if (prefs.muted) store.run("DELETE FROM monitoring_jobs WHERE namespace=? AND type='alert' AND post_id IN (SELECT id FROM posts WHERE namespace=? AND author_id=?)",namespace,namespace,id);
     })();
     monitor.rerank(namespace,'',id);
@@ -337,7 +464,7 @@ export function createApi(monitor:Monitor,options:{
       WHERE ${source&&!collector?'namespace':'collector'}=? AND (decision_at,id)<(?,?) ${unread==='true'?'AND read_at IS NULL':''}
       ORDER BY decision_at DESC,id DESC LIMIT ?`,collector??source??store.active.id,before??Number.MAX_SAFE_INTEGER,beforeId??'',limit+1);
     const page=rows.slice(0,limit),last=page.at(-1);
-    return {items:page.map(row=>store.alert(row)),cursor:rows.length>limit&&last?{before:last.decision_at,beforeId:last.id}:null};
+    return {items:page.map(row=>store.alert(row,monitor.clock())),cursor:rows.length>limit&&last?{before:last.decision_at,beforeId:last.id}:null};
   });
   api.put('/api/v1/notifications/:id/read',req=>{
     const {id}=idParam.parse(req.params),{read}=z.strictObject({read:z.boolean()}).parse(req.body);
@@ -383,7 +510,8 @@ export function createApi(monitor:Monitor,options:{
         }
       }
       store.set('preferences',preferences);
-      if(JSON.stringify(previous.weights)!==JSON.stringify(preferences.weights)||JSON.stringify(previous.importantTerms)!==JSON.stringify(preferences.importantTerms))
+      if(JSON.stringify(previous.weights)!==JSON.stringify(preferences.weights)||JSON.stringify(previous.importantTerms)!==JSON.stringify(preferences.importantTerms)||
+        JSON.stringify(previous.freshness)!==JSON.stringify(preferences.freshness)||JSON.stringify(previous.quality)!==JSON.stringify(preferences.quality))
         monitor.rerankStored();
     })();
     store.set('next:'+store.active.id,monitor.clock()+preferences.intervalSeconds*1000);
@@ -394,9 +522,11 @@ export function createApi(monitor:Monitor,options:{
   api.get('/api/v1/sources',async():Promise<SourceInfo[]>=>{
     const worker=await options.twscrape?.status();
     const status=monitor.status;
+    const accounts=options.accounts?.accounts;
     return store.sources.map(row=>{
-      const browser=row.id==='session'?browserState:undefined;
-      const session=row.id==='session'?options.website?.state:undefined;
+      const browser=row.id==='session'?(accounts?accounts.find(account=>account.id==='default')?.browser??
+        {status:'Disconnected' as const,persistent:false}:browserState):undefined;
+      const session=row.id==='session'?website?.state:undefined;
       const supported=row.id!=='session'||(!!session&&session.status!=='Unsupported');
       const pythonWorker=worker?.status==='Ready'?`Ready for ${supported?'live collection':'local imports'} (twscrape ${worker.version})`:worker?.status;
       const postCount=store.count(`SELECT count(*) n FROM post_sources s JOIN posts p ON p.namespace=s.namespace AND p.id=s.post_id
@@ -404,13 +534,27 @@ export function createApi(monitor:Monitor,options:{
       return {
         id:row.id,active:!!row.active,configured:supported&&!!row.configured,status:session?.status??row.status,error:supported?row.error_code:null,
         lastSuccess:row.last_success_at,nextDue:row.active&&supported?status.nextDue:null,postCount,gap:row.gap,coverage:store.coverage(row.id),capabilities:[...(monitor.sources.get(row.id)?.capabilities??[])],
-        ...(browser?{browser:{...browser,available:!!options.browserAccount},account:browser.status==='Connected'?browser.handle:null,pythonWorker,
+        ...(browser?{browser:{...browser,available:!!options.browserAccount},account:browser.status==='Connected'?browser.handle:null,pythonWorker,accounts,
+          ...(worker?.status==='Ready'&&options.collectionPermission?{collectionPermission:store.value('collection:permission',false)}:{}),
           requestUsage:worker?.status==='Ready'?store.requestUsage(monitor.clock(),worker.limits):undefined,
           manualPosts:store.count("SELECT count(*) n FROM post_sources WHERE collector='manual'")}:{}),
       };
     });
   });
+  api.put('/api/v1/sources/session/permission',async req=>{
+    if(!options.collectionPermission)throw missing();
+    const {enabled}=z.strictObject({enabled:z.boolean()}).parse(req.body);
+    if(enabled&&(await options.twscrape?.status())?.status!=='Ready')
+      throw new ApiError(503,'COLLECTION_UNAVAILABLE','The collection engine is unavailable.');
+    if(enabled!==store.value('collection:permission',false))options.collectionPermission(enabled);
+    return {enabled};
+  });
   api.post('/api/v1/sources/session/browser',async req=>{
+    if(options.accounts){
+      monitor.invalidate();
+      try{return await options.accounts.browser('default',browserActionSchema.parse(req.body));}
+      finally{monitor.wake();}
+    }
     if(!options.browserAccount)throw new ApiError(409,'DESKTOP_REQUIRED','Open the Smart Monitor desktop app to use the local X sign-in window.');
     const action=browserActionSchema.parse(req.body);
       if (action.action === 'disconnect') {
@@ -422,6 +566,11 @@ export function createApi(monitor:Monitor,options:{
     return result;
   });
   api.post('/api/v1/sources/session/connect', async () => {
+    if(options.accounts){
+      monitor.invalidate();
+      try{return await options.accounts.connect('default',AbortSignal.timeout(20_000));}
+      finally{monitor.wake();}
+    }
     if (!options.website) {
       throw new ApiError(
         503,
@@ -458,10 +607,45 @@ export function createApi(monitor:Monitor,options:{
       status: options.website.state.status,
     };
   });
+  const slotParams=z.strictObject({id:accountSlot});
+  const accounts=()=>{
+    if(erasing)throw new ApiError(409,'PROFILE_ERASING','The local profile is being erased.');
+    if(!options.accounts)throw missing();
+    return options.accounts;
+  };
+  api.post('/api/v1/accounts',(_req,res)=>res.status(201).send(accounts().add(monitor.clock())));
+  api.patch('/api/v1/accounts/:id',req=>{
+    const {id}=slotParams.parse(req.params),{enabled}=z.strictObject({enabled:z.boolean()}).parse(req.body);
+    monitor.invalidate();
+    accounts().enable(id,enabled);
+    monitor.wake();
+    return {enabled};
+  });
+  api.post('/api/v1/accounts/:id/browser',async req=>{
+    const {id}=slotParams.parse(req.params),action=browserActionSchema.parse(req.body);
+    if(action.action==='disconnect')monitor.invalidate();
+    try{return await accounts().browser(id,action);}
+    finally{monitor.wake();}
+  });
+  api.post('/api/v1/accounts/:id/connect',async req=>{
+    const {id}=slotParams.parse(req.params);
+    monitor.invalidate();
+    try{return await accounts().connect(id,AbortSignal.timeout(20_000));}
+    finally{monitor.wake();}
+  });
+  api.delete('/api/v1/accounts/:id',async(req,res)=>{
+    const {id}=slotParams.parse(req.params);
+    z.strictObject({confirm:z.literal(true)}).parse(req.body);
+    monitor.invalidate();
+    try{await accounts().remove(id);}
+    finally{monitor.wake();}
+    monitor.signal('watchlists.changed','posts.changed');
+    return res.status(204).send();
+  });
   api.put('/api/v1/sources/:id/active',async req=>{
     const {id}=choice.parse(req.params);
-    if(id==='session'&&options.website?.state.status==='Unsupported')throw new ApiError(409,'SOURCE_NOT_READY','An authorized X collection interface is not available.');
-    if(id==='session'&&options.website?.nextAllowedAt===Infinity)throw new ApiError(409,'SOURCE_NOT_READY','Reconnect your collection session before selecting it.');
+    if(id==='session'&&website?.state.status==='Unsupported')throw new ApiError(409,'SOURCE_NOT_READY','An authorized X collection interface is not available.');
+    if(id==='session'&&!options.accounts&&website?.nextAllowedAt===Infinity)throw new ApiError(409,'SOURCE_NOT_READY','Reconnect your collection session before selecting it.');
     if (id===store.active.id) return monitor.status;
     if(!store.sources.find(s=>s.id===id)?.configured||!monitor.sources.get(id))throw new ApiError(409,'SOURCE_NOT_READY','Configure and authorize this source before selecting it.');
     monitor.invalidate();
@@ -510,7 +694,9 @@ export function createApi(monitor:Monitor,options:{
     importJob?.abort();
     try {
       await options.erase();
+      for(const active of sessions.values())active.expires=0;
       sessions.clear();bootstrap.clear();
+      onChange('reset');
     } finally {erasing=false;}
     return res.status(204).send();
   });
@@ -535,5 +721,5 @@ export function createApi(monitor:Monitor,options:{
   });
   if (options.webRoot && existsSync(options.webRoot)) void api.register(staticFiles,{root:options.webRoot,index:['index.html']});
   else api.get('/',(_req,res)=>res.type('text/plain').send('Smart Monitor runs locally. Build the web app to open the dashboard.'));
-  return {api,setBrowserAccount,setOrigin:(value:string)=>{origin=value;},clearSessions:()=>{sessions.clear();bootstrap.clear();}};
+  return {api,setOrigin:(value:string)=>{origin=value;}};
 }

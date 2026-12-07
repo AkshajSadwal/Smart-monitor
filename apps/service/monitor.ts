@@ -1,11 +1,12 @@
 import {randomUUID} from 'node:crypto';
 import {EventEmitter} from 'node:events';
-import {X_MIN_POLL_SECONDS,type Candidate,type CollectorId,type Match,type Metrics,type MonitorStatus,type Settings,type Source,type Watchlist} from '../../packages/contracts/index';
+import {isFresh,X_MIN_POLL_SECONDS,type Candidate,type CollectorId,type Match,type Metrics,type MonitorStatus,type Settings,type Source,type Watchlist} from '../../packages/contracts/index';
 import {SourceManager,type Collector,type CommitPage} from '../../packages/collection-core/collector';
 import {simulatedCollector} from './simulated';
-import {localTime,quietNow,scorePost} from './rank';
+import {freshnessFilter,localTime,quietNow,scorePost} from './rank';
 import {canonicalUrl,hash,json,type Store} from './storage';
 import {notifyNative,type Notify} from './notifier';
+import {assessQuality,cacheQuality,refreshAuthorQuality} from './quality';
 
 const minute=60_000;
 export class Monitor {
@@ -16,7 +17,7 @@ export class Monitor {
   private collecting?:CollectorId;
   readonly sources:SourceManager;
   private running=false;
-  private lastCleanup=0;
+  private nextCleanupAt=0;
   constructor(readonly store:Store,readonly clock=Date.now,readonly notify:Notify=notifyNative,readonly activate?:(source:Source,id:string,original:string|null)=>void,...collectors:Collector[]) {
     this.sources=new SourceManager(simulatedCollector(store),...collectors);
     this.events.setMaxListeners(0);
@@ -41,16 +42,21 @@ export class Monitor {
   wake() {
     if (this.timer) clearTimeout(this.timer);
     this.timer=undefined;
-    if (!this.running || this.flight || this.store.paused) return;
+    if (!this.running || this.flight) return;
+    if(this.store.paused){
+      this.timer=setTimeout(()=>void this.tick(),Math.max(100,this.nextCleanupAt-this.clock()));
+      this.timer.unref();
+      return;
+    }
     const source=this.store.active.id;
     const collector=this.sources.get(source);
     const alert=this.store.get<{due:number|null}>("SELECT min(due_at) AS due FROM monitoring_jobs WHERE collector=? AND type='alert'",source)?.due;
     const recheck=this.store.get<{due:number|null}>("SELECT min(due_at) AS due FROM monitoring_jobs WHERE collector=? AND type='recheck'",source)?.due;
     const poll=this.store.lists.some(l=>l.enabled)?this.pollDue(source):Infinity;
     const lookup=collector?.lookup?Math.max(recheck??Infinity,collector.nextAllowedAt??0,collector.nextLookupAt??0):Infinity;
-    const due=Math.min(poll,alert??Infinity,lookup);
+    const due=Math.min(poll,alert??Infinity,lookup,this.nextCleanupAt);
     const timeout=Math.min(Math.max(100,due-this.clock()),60_000);
-    this.timer=setTimeout(()=>void this.tick().finally(()=>this.wake()),timeout);
+    this.timer=setTimeout(()=>void this.tick(),timeout);
     this.timer.unref();
   }
   invalidate() {
@@ -92,9 +98,10 @@ export class Monitor {
   private async cycle(signal:AbortSignal) {
     const now=this.clock(), source=this.store.active.id, settings=this.store.settings;
     const collector=this.sources.get(source);
-    if (now-this.lastCleanup>=86_400_000) this.cleanup(now,settings);
+    if (now>=this.nextCleanupAt) this.cleanup(now,settings);
     if (this.store.paused) return;
     const lists=this.store.lists.filter(l=>l.enabled);
+    if(source==='session')this.backfillQuality(lists,now);
     if (lists.length && collector && now>=this.pollDue(source)) {
       const next=now+1000*this.intervalSeconds(source);
       this.store.changeCoverage(source,{lastAttempt:now,pages:0,posts:0});
@@ -119,6 +126,7 @@ export class Monitor {
       const alert=this.store.db.transaction(()=>this.decide(job.namespace,job.post_id,job.id,now,settings,lists,job.due_at))();
       if (alert) this.deliver(alert);
     }
+    if(!signal.aborted)this.digest(source,lists,now,settings);
   }
   private commit(source:CollectorId,lists:Watchlist[],signal:AbortSignal):CommitPage {
     return (posts,historical,key,state)=>{
@@ -158,8 +166,11 @@ export class Monitor {
         }
       }
     }
-    if(this.store.persist(post,now)||post.collector==='manual')
-      this.rank(post.namespace,post.id,lists,now,recheck,historical,false);
+    const newAccount=post.collectionAccount&&!this.store.get('SELECT 1 FROM account_posts WHERE namespace=? AND post_id=? AND slot=?',post.namespace,post.id,post.collectionAccount);
+    const persisted=this.store.persist(post,now);
+    if(persisted||newAccount||post.collector==='manual'){
+      this.rank(post.namespace,post.id,lists,now,recheck,historical,false,post);
+    }
     return post.id;
   }
   rerank(namespace:Source,id:string,authorId:string|null,now=this.clock()) {
@@ -177,10 +188,26 @@ export class Monitor {
       for(const row of rows)this.rank(row.namespace,row.id,lists,now,false,false,true);
     })();
   }
-  private rank(namespace:Source,id:string,lists:Watchlist[],now:number,recheck:boolean,historical:boolean,feedbackOnly:boolean) {
+  private backfillQuality(lists:Watchlist[],now:number){
+    const rows=this.store.all<import('./storage').PostRow>(`SELECT p.*,a.handle,a.display_name FROM posts p
+      LEFT JOIN authors a ON a.namespace=p.namespace AND a.id=p.author_id
+      WHERE p.namespace='x' AND p.text IS NOT NULL AND NOT EXISTS(SELECT 1 FROM post_quality q WHERE q.namespace=p.namespace AND q.post_id=p.id)
+      AND EXISTS(SELECT 1 FROM scores s WHERE s.namespace=p.namespace AND s.post_id=p.id)
+      ORDER BY p.first_seen_at,p.id LIMIT 24`);
+    if(!rows.length)return;
+    this.store.db.transaction(()=>{
+      for(const row of rows){
+        cacheQuality(this.store,this.store.candidate(row),now);
+        this.rank('x',row.id,lists,now,false,true,true);
+      }
+    })();
+    this.signal('posts.changed');
+  }
+  private rank(namespace:Source,id:string,lists:Watchlist[],now:number,recheck:boolean,historical:boolean,feedbackOnly:boolean,
+    metadata?:Pick<Candidate,'authorCreatedAt'|'authorPostCount'|'collectionAccount'>) {
     const row=this.store.row(namespace,id);
     if(!row?.text)return;
-    const candidate=this.store.candidate(row);
+    const candidate={...this.store.candidate(row),authorCreatedAt:metadata?.authorCreatedAt,authorPostCount:metadata?.authorPostCount};
     const settings=this.store.settings;
     const {authorId}=candidate;
     const first=row.first_seen_at;
@@ -190,65 +217,88 @@ export class Monitor {
       namespace,id,candidate.observedAt-6*60*minute,candidate.observedAt-5*minute);
     const prefs=this.store.preferences(namespace,authorId);
     const affinity=authorId ? this.store.get<{sum:number|null}>(`
-      SELECT sum(CASE WHEN f.rating='irrelevant' THEN -1 WHEN f.rating='useful' OR f.favorite=1 THEN 1 ELSE 0 END) sum
+      SELECT sum(CASE WHEN f.rating IN ('irrelevant','spam','duplicate','misleading') THEN -1 WHEN f.rating='useful' OR f.favorite=1 THEN 1 ELSE 0 END) sum
       FROM feedback f JOIN posts p ON p.namespace=f.namespace AND p.id=f.post_id WHERE p.namespace=? AND p.author_id=?`,namespace,authorId)?.sum : null;
     const feedback=this.store.feedback(namespace,id);
     const imported=candidate.observation.startsWith('manual:');
-    const relation=(kind:string)=>imported?undefined:this.store.get<{value:number}>(`
-      SELECT a.value FROM account_relationships a JOIN data_sources d ON d.id=a.source_id AND d.account_id=a.account_id
-      WHERE a.source_id=? AND a.author_id=? AND a.kind=? AND a.expires_at>?`,
-      namespace==='x'?'session':'mock',authorId,kind,now)?.value;
+    const relation=(kind:string,slot:string)=>imported?undefined:this.store.get<{value:number}>(`
+      SELECT a.value FROM account_relationships a WHERE a.source_id=? AND a.account_id=? AND a.author_id=? AND a.kind=? AND a.expires_at>?`,
+      namespace==='x'?'session':'mock',this.store.accountIdentity(slot),authorId,kind,now)?.value;
     const relationship=imported?undefined:storeFollowing(this.store,namespace,authorId,now);
     const authorLikes=namespace==='x'&&authorId&&candidate.metrics.likes!==null&&candidate.createdAt!==null?
       this.store.all<{likes:number}>(`SELECT json_extract(metrics_json,'$.likes') AS likes FROM posts
         WHERE namespace=? AND author_id=? AND canonical_id<>? AND json_type(metrics_json,'$.likes')='integer'
         AND created_at IS NOT NULL AND abs((last_seen_at-created_at)-?)<=3600000
         ORDER BY last_seen_at DESC LIMIT 20`,namespace,authorId,candidate.canonicalId,candidate.observedAt-candidate.createdAt).map(row=>row.likes).sort((a,b)=>a-b):[];
-    const factors={...prefs,following:relation('following')??relationship,likedAuthor:relation('liked-author'),
-      feedback:feedback.rating==='irrelevant'?0:feedback.rating==='useful'||feedback.favorite?1:affinity?+(affinity>0):undefined,
+    const reported=feedback.rating==='spam'||feedback.rating==='duplicate'||feedback.rating==='misleading';
+    const restored=!!this.store.get('SELECT 1 FROM quality_overrides WHERE namespace=? AND post_id=?',namespace,id);
+    const accountSlots=namespace==='x'&&!imported?this.store.all<{slot:string}>('SELECT slot FROM account_posts WHERE namespace=? AND post_id=?',namespace,id):[];
+    const factors={...prefs,
+      feedback:feedback.rating==='irrelevant'||reported?0:feedback.rating==='useful'||feedback.favorite?1:affinity?+(affinity>0):undefined,
       authorMedianLikes:authorLikes.length>=5?authorLikes[Math.floor(authorLikes.length/2)]:undefined,
       previous:previous?{collectedAt:previous.collected_at,metrics:json<Metrics>(previous.metrics)}:undefined,
       repeated:!!(authorId && this.store.get('SELECT 1 FROM posts WHERE namespace=? AND author_id=? AND content_hash=? AND id<>? AND first_seen_at BETWEEN ? AND ? LIMIT 1',
         namespace,authorId,hash(candidate.text.normalize('NFKC').toLowerCase().replace(/\s+/gu,' ').trim()),id,first-24*60*minute,first))};
     const isQuiet=quietNow(now,settings.quiet);
+    let cached=false;
     let eligibleRecheck=false;
     const matches:Match[]=[];
     for (const list of lists) {
       const prior=before.find(m=>m.listId===list.id);
       if(feedbackOnly&&!prior)continue;
-      const {result,unresolved}=scorePost(candidate,list,settings,factors);
+      const slot=list.accountSlot??'default';
+      if(namespace==='x'&&!imported&&(accountSlots.length||list.accountSlot)&&!accountSlots.some(record=>record.slot===slot)){
+        if(prior)this.store.run('UPDATE scores SET explanation=? WHERE namespace=? AND post_id=? AND list_id=?',
+          JSON.stringify({...prior,classification:'silent',suppression:'Collected under another X account',
+            quality:{score:100,signals:[],...prior.quality,filtered:'Collected under another X account'}}),namespace,id,list.id);
+        continue;
+      }
+      const freshness=freshnessFilter(candidate,list,settings,now);
+      const policy=list.quality??settings.quality;
+      const {result,unresolved,intent,requiredFilter}=scorePost(candidate,list,settings,{...factors,following:relation('following',slot)??(slot==='default'?relationship:undefined),
+        likedAuthor:relation('liked-author',slot),
+        quality:!freshness&&policy.level!=='Off'&&(namespace==='x'||list.quality)?intent=>{
+          if(!cached){cacheQuality(this.store,candidate,now);cached=true;}
+          return assessQuality(this.store,candidate,policy,now,factors,intent);
+        }:undefined});
       if (!result) {
         eligibleRecheck ||= unresolved;
         if(feedbackOnly&&prior&&prefs.muted){
           this.store.run('UPDATE scores SET explanation=? WHERE namespace=? AND post_id=? AND list_id=?',
-            JSON.stringify({...prior,classification:'silent',suppression:'Author muted'}),namespace,id,list.id);
+            JSON.stringify({...prior,classification:'silent',suppression:'Author muted',quality:{score:100,signals:[],...prior.quality,filtered:'Author muted'}}),namespace,id,list.id);
           continue;
         }
         this.store.run('DELETE FROM scores WHERE namespace=? AND post_id=? AND list_id=?',namespace,id,list.id);
         continue;
       }
+      const filtered=freshness??requiredFilter??(restored?undefined:reported?'Marked '+feedback.rating:intent.status!=='match'?intent.reason:result.quality?.filtered);
       const match:Match={...result,listId:list.id,listName:list.name,revision:list.revision,
-        suppression:feedbackOnly?(prior?.suppression==='Author muted'?null:prior?.suppression??null):historical?'Historical collection':isQuiet&&result.classification!=='silent'?'Quiet hours':null};
-      if (recheck && prior?.classification==='silent' && result.classification!=='silent') {
+        suppression:filtered??(feedbackOnly?(prior?.suppression===prior?.quality?.filtered||prior?.suppression==='Author muted'?null:prior?.suppression??null):historical?'Historical collection':isQuiet&&result.classification!=='silent'?'Quiet hours':null)};
+      if(filtered||restored||result.quality)match.quality={score:100,signals:[],...result.quality,filtered,restored};
+      if(filtered)match.classification='silent';
+      if (recheck && prior?.classification==='silent' && match.classification!=='silent') {
         match.classification='delayed';
         match.previousScore=prior.score;
       }
-      if(feedbackOnly&&prior?.classification==='delayed'&&result.classification!=='silent'){
+      if(feedbackOnly&&prior?.classification==='delayed'&&match.classification!=='silent'){
         match.classification='delayed';
         match.previousScore=prior.previousScore;
       }
-      eligibleRecheck ||= match.classification==='silent' && result.score>=list.standard-10;
+      eligibleRecheck ||= !filtered&&match.classification==='silent' && result.score>=list.standard-10;
       matches.push(match);
       this.store.run('INSERT INTO scores VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(namespace,post_id,list_id) DO UPDATE SET score=excluded.score,revision=excluded.revision,settings_revision=excluded.settings_revision,explanation=excluded.explanation,scored_at=excluded.scored_at',
         namespace,id,list.id,match.score,list.revision,this.store.revision('preferences'),JSON.stringify(match),now);
     }
+    if(authorId&&(cached||feedbackOnly&&this.store.get('SELECT 1 FROM post_quality WHERE namespace=? AND post_id=?',namespace,id)))
+      refreshAuthorQuality(this.store,namespace,authorId,now);
     if(feedbackOnly)return;
     if (!historical && !isQuiet && matches.some(m=>m.classification!=='silent')) {
       const immediate=matches.some(m=>m.classification==='immediate'||m.classification==='delayed');
       this.store.schedule(`alert:${namespace}:${id}`,'alert',namespace,id,now+(immediate?0:minute),{});
     }
     if (!recheck && !historical && eligibleRecheck && candidate.createdAt!==null && now-candidate.createdAt<6*60*minute) {
-      if(this.sources.get(this.store.active.id)?.lookup)for (const [attempt,delay] of [[1,15],[2,60]]) this.store.schedule(`recheck:${this.store.active.id}:${namespace}:${id}:${attempt}`,'recheck',namespace,id,now+delay*minute,{attempt});
+      if(this.sources.get(this.store.active.id)?.lookup)for (const [attempt,delay] of [[1,15],[2,60]])
+        this.store.schedule(`recheck:${this.store.active.id}:${namespace}:${id}:${attempt}`,'recheck',namespace,id,now+delay*minute,{attempt,slot:metadata?.collectionAccount});
     }
   }
   private async recheck(source:CollectorId,collector:Collector|undefined,lists:Watchlist[],now:number,signal:AbortSignal) {
@@ -256,13 +306,14 @@ export class Monitor {
     const jobs=this.store.jobs('recheck',source,now);
     const inputs=jobs.flatMap(job=>{
       const row=this.store.row(job.namespace,job.post_id);
-      if (!row || row.created_at===null || now-row.created_at>=6*60*minute ||
+      if (!row || row.created_at===null || now-row.created_at>=6*60*minute || !this.freshMatch(row,lists,now) ||
         this.store.get('SELECT 1 FROM notifications WHERE namespace=? AND canonical_id=?',job.namespace,row.canonical_id)) return [];
-      return [{job,post:this.store.candidate(row)}];
+      const {slot}=json<{slot?:string}>(job.payload);
+      return [{job,post:{...this.store.candidate(row),collectionAccount:slot}}];
     });
     const fresh=source==='session' ? this.store.all<import('./storage').PostRow>(
       "SELECT p.*,a.handle,a.display_name FROM posts p LEFT JOIN authors a ON p.namespace=a.namespace AND p.author_id=a.id WHERE p.namespace='x' AND p.verified_at<=? AND EXISTS(SELECT 1 FROM post_sources s WHERE s.post_id=p.id AND s.namespace=p.namespace AND s.collector=?) LIMIT 25",
-      now-23*60*minute,source).map(row=>this.store.candidate(row)) : [];
+      now-23*60*minute,source).filter(row=>this.freshMatch(row,lists,now)).map(row=>this.store.candidate(row)) : [];
     if (!jobs.length && !fresh.length) return;
     const inputsById=new Map(inputs.map(v=>[v.post.id,v]));
     const growth=await collector.lookup([...new Map([...inputs.map(v=>v.post),...fresh].map(p=>[p.id,p])).values()].slice(0,25),now,signal,
@@ -282,6 +333,12 @@ export class Monitor {
     })();
     this.signal('posts.changed','overview.changed');
   }
+  private freshMatch(row:{namespace:Source;id:string;created_at:number|null},lists:Watchlist[],now:number){
+    return this.store.matches(row.namespace,row.id).some(match=>{
+      const list=lists.find(list=>list.id===match.listId);
+      return list&&!match.quality?.filtered&&isFresh(row.created_at,list.freshness??this.store.settings.freshness,now);
+    });
+  }
   private decide(source:Source,id:string,jobId:string,now:number,settings:Settings,lists:Watchlist[],due:number) {
     const row=this.store.row(source,id);
     this.store.run('DELETE FROM monitoring_jobs WHERE id=?',jobId);
@@ -298,8 +355,16 @@ export class Monitor {
       if (match.classification==='silent') continue;
       const list=lists.find(l=>l.id===match.listId);
       const last=this.store.get<{value:number}>('SELECT value FROM notification_limits WHERE key=?',match.listId)?.value;
+      const authorKey=row.author_id?`author:${source}:${match.listId}:${row.author_id}`:null;
+      const authorLast=authorKey?this.store.get<{value:number}>('SELECT value FROM notification_limits WHERE key=?',authorKey)?.value:undefined;
+      const group=match.quality?.group;
+      const groupKey=group?`opportunity:${source}:${group}`:null;
       const suppression=policy??(!list?.enabled||list.revision!==match.revision?'Watchlist changed':
-        (last!==undefined&&now-last<list.cooldownSeconds*1000?'Watchlist cooldown':match.suppression));
+        !isFresh(row.created_at,list.freshness??settings.freshness,now)?'Older than your selected date limit':
+        match.quality?.filtered??(groupKey&&this.store.get('SELECT 1 FROM notification_limits WHERE key=?',groupKey)?'Duplicate opportunity already notified':
+        list.dailyAlertCap!==undefined&&this.store.count('SELECT count(*) n FROM notifications WHERE list_id=? AND local_day=?',list.id,day)>=list.dailyAlertCap?'Watchlist daily alert limit':
+        authorLast!==undefined&&now-authorLast<(list.authorCooldownSeconds??0)*1000?'Author notification cooldown':
+        last!==undefined&&now-last<list.cooldownSeconds*1000?'Watchlist cooldown':match.suppression));
       if (suppression) {
         this.store.run('UPDATE scores SET explanation=? WHERE namespace=? AND post_id=? AND list_id=?',JSON.stringify({...match,suppression}),source,id,match.listId);
         continue;
@@ -309,9 +374,45 @@ export class Monitor {
       const native=settings.nativeNotifications&&(source!=='mock'||settings.simulatedNotifications);
       this.store.run('INSERT INTO notifications VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',key,source,row.canonical_id,id,match.listId,match.listName,now,day,match.classification,match.score,reason,null,native?'started':'disabled',this.store.active.id);
       this.store.run('INSERT INTO notification_limits VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',match.listId,now);
+      for(const limitKey of [authorKey,groupKey])if(limitKey)
+        this.store.run('INSERT INTO notification_limits VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value',limitKey,now);
       return {key,source,id,reason,native};
     }
     this.signal('posts.changed');
+  }
+  private digest(source:CollectorId,lists:Watchlist[],now:number,settings:Settings){
+    if(!settings.digest||quietNow(now,settings.quiet))return;
+    const {day,time}=localTime(now,settings.quiet.zone);
+    const key=`digest:${source}:${day}`;
+    if(time<'18:00'||this.store.value(key,false)||this.store.count('SELECT count(*) n FROM notifications WHERE local_day=?',day)>=settings.dailyCap)return;
+    const rows=this.store.all<{namespace:Source;id:string;created_at:number|null;group_key:string|null}>(`SELECT DISTINCT p.namespace,p.id,p.created_at,q.group_key
+      FROM posts p JOIN scores s ON s.namespace=p.namespace AND s.post_id=p.id
+      JOIN post_sources o ON o.namespace=p.namespace AND o.post_id=p.id
+      LEFT JOIN post_quality q ON q.namespace=p.namespace AND q.post_id=p.id
+      WHERE o.collector=? AND p.first_seen_at>=? AND json_extract(s.explanation,'$.classification')='silent'
+      AND json_extract(s.explanation,'$.quality.filtered') IS NULL AND s.score>=50
+      AND NOT EXISTS(SELECT 1 FROM notifications n WHERE n.namespace=p.namespace AND n.canonical_id=p.canonical_id)
+      ORDER BY s.score DESC LIMIT 50`,source,now-24*60*minute).filter(row=>this.freshMatch(row,lists,now));
+    const choices=new Map<string,typeof rows[number]>();
+    for(const row of rows){
+      const group=row.group_key??row.id;
+      if(choices.has(group)||this.store.get('SELECT 1 FROM notification_limits WHERE key IN (?,?)',
+        `opportunity:${row.namespace}:${group}`,`digest-item:${row.namespace}:${group}`))continue;
+      choices.set(group,row);
+    }
+    const count=choices.size;
+    if(!count)return;
+    const namespace=source==='mock'?'mock':'x',id=randomUUID();
+    this.store.db.transaction(()=>{
+      this.store.set(key,true);
+      this.store.run('INSERT INTO notifications VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)',id,namespace,key,null,null,'Daily digest',now,day,'digest',0,
+        `${count} relevant feed-only post${count===1?'':'s'} from the last 24 hours`,null,'disabled',source);
+      [...choices.entries()].slice(0,5).forEach(([group,post],position)=>{
+        this.store.run('INSERT INTO digest_entries VALUES (?,?,?,?)',id,position,post.namespace,post.id);
+        this.store.run('INSERT INTO notification_limits VALUES (?,?)',`digest-item:${post.namespace}:${group}`,now);
+      });
+    })();
+    this.signal('notifications.changed','overview.changed');
   }
   private deliver(alert:{key:string;source:Source;id:string;reason:string;native:boolean}) {
     this.signal('notifications.changed','overview.changed');
@@ -331,18 +432,20 @@ export class Monitor {
   }
   private cleanup(now:number,settings:Settings) {
     const cutoff=now-settings.retentionDays*24*60*minute;
-    this.store.db.transaction(()=>{
-      this.store.run('DELETE FROM posts WHERE rowid IN (SELECT rowid FROM posts WHERE first_seen_at<? LIMIT 250)',cutoff);
+    const batch=250;
+    const full=this.store.db.transaction(()=>{
+      const posts=this.store.run('DELETE FROM posts WHERE rowid IN (SELECT rowid FROM posts WHERE first_seen_at<? LIMIT ?)',cutoff,batch).changes;
       this.store.run("UPDATE notifications SET post_id=NULL,reason='Post unavailable' WHERE post_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM posts WHERE posts.namespace=notifications.namespace AND posts.id=notifications.post_id)");
-      this.store.run('DELETE FROM notifications WHERE rowid IN (SELECT rowid FROM notifications WHERE decision_at<? LIMIT 250)',cutoff);
+      const notifications=this.store.run('DELETE FROM notifications WHERE rowid IN (SELECT rowid FROM notifications WHERE decision_at<? LIMIT ?)',cutoff,batch).changes;
       this.store.run('DELETE FROM monitoring_jobs WHERE post_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM posts WHERE posts.namespace=monitoring_jobs.namespace AND posts.id=monitoring_jobs.post_id)');
-      this.store.run('DELETE FROM authors WHERE rowid IN (SELECT a.rowid FROM authors a WHERE last_seen_at<? AND NOT EXISTS(SELECT 1 FROM posts p WHERE p.author_id=a.id AND p.namespace=a.namespace) AND NOT EXISTS(SELECT 1 FROM author_preferences f WHERE f.author_id=a.id AND f.namespace=a.namespace) LIMIT 250)',cutoff);
+      const authors=this.store.run('DELETE FROM authors WHERE rowid IN (SELECT a.rowid FROM authors a WHERE last_seen_at<? AND NOT EXISTS(SELECT 1 FROM posts p WHERE p.author_id=a.id AND p.namespace=a.namespace) AND NOT EXISTS(SELECT 1 FROM author_preferences f WHERE f.author_id=a.id AND f.namespace=a.namespace) LIMIT ?)',cutoff,batch).changes;
       this.store.run('DELETE FROM account_relationships WHERE expires_at<?',now);
-      this.store.run("UPDATE posts SET text=NULL,content_hash=NULL WHERE rowid IN (SELECT rowid FROM posts WHERE namespace='x' AND verified_at<? AND text IS NOT NULL LIMIT 250)",now-24*60*minute);
+      const previews=this.store.run("UPDATE posts SET text=NULL,content_hash=NULL WHERE rowid IN (SELECT rowid FROM posts WHERE namespace='x' AND verified_at<? AND text IS NOT NULL LIMIT ?)",now-24*60*minute,batch).changes;
       const cutoffDate=new Date(cutoff).toISOString().slice(0,10);
       this.store.run("DELETE FROM notification_limits WHERE (key LIKE 'cap:%' AND key<?) OR (key NOT LIKE 'cap:%' AND value<?)",'cap:'+cutoffDate,cutoff);
+      return [posts,notifications,authors,previews].includes(batch);
     })();
-    this.lastCleanup=now;
+    this.nextCleanupAt=now+(full?minute:24*60*minute);
   }
 }
 

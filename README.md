@@ -1,77 +1,47 @@
-# X Smart Monitor
+# Smart Monitor
 
-Smart Monitor runs a local background worker with a Next.js dashboard, SQLite history, watchlists, personalized ranking, popularity tracking and desktop alerts. The Electron desktop window and system tray use the same worker as the browser launcher.
+Smart Monitor is a local-first desktop app for tracking topics on X. It ranks matching posts against your watchlists, tracks engagement changes and can send Windows notifications while the app runs in the system tray.
 
-## Run locally
+## Windows installation
 
-With Node.js 24.15 or newer in the 24.x series, run these commands from the checkout.
+The Windows Preview targets **Windows x64**. On the [GitHub Releases page](https://github.com/AkshajSadwal/Smart-monitor/releases), download the setup executable and its SHA-256 file when they are available. Compare the published digest with `Get-FileHash -Algorithm SHA256 <installer-path>` in PowerShell before running setup. Check the release notes for the installer’s signing status.
 
-~~~sh
-npm ci
-npm run build
-npm run monitor -- open
-~~~
+Setup includes Node.js, Python and the required packages. Open Smart Monitor from the Start menu or desktop shortcut. Other platforms may build from source, but this preview supplies and verifies only the Windows x64 distribution.
 
-In **Watchlists**, choose **Use SQLite example**, preview and save the rule, then start monitoring from **Dashboard**. A fresh profile opens in **Simulated** mode with monitoring paused. Closing the tab leaves the worker active. Use `npm run monitor -- status`, `pause`, `resume` or `stop` to control it.
+## Getting started
 
-For development desktop sign-in, stop any browser-launched worker first. In PowerShell:
+1. Open **Watchlists**, choose **Use SQLite example**, and save the example watchlist.
+2. Select **Start monitoring**. New profiles start paused in **Simulated** mode, which uses local example posts.
+3. Open **Post feed** to inspect matches and ranking reasons. Adjust freshness, quality filters, quiet hours and notification limits in **Settings**.
+4. Close the dashboard to leave monitoring in the system tray. The tray menu can start the app at sign-in or quit it completely.
 
-~~~powershell
-npm run monitor -- stop
-npm run start -w @monitor/desktop
-~~~
+**Data Sources** also supports manually sharing an X post or importing selected JSON or JSONL records. The import dialog offers a sample file. Manual imports match watchlists locally and generate no alerts.
 
-The app listens on loopback and issues a short-lived, single-use launcher URL. Use `MONITOR_PROFILE` for an alternate profile. Default locations are `%LOCALAPPDATA%\X Smart Monitor`, `~/Library/Application Support/X Smart Monitor` on macOS, and `${XDG_DATA_HOME:-~/.local/share}/x-smart-monitor` on Linux.
+## Automatic X collection
 
-## Collection modes
+Automatic collection starts off. Enable it only if X has authorized automated reads using this integration. Signing in and acknowledging permission in the app do not grant that authorization. If authorized, open **Data Sources → Local X Account**, acknowledge permission, sign in and confirm your profile, then enable collection for the account. Smart Monitor stops or suspends collection when it encounters a restriction, verification challenge or rate limit. [X Automation Rules](https://help.x.com/en/rules-and-policies/x-automation)
 
-- **Local X Account** opens a separate desktop window for manual X sign-in. Automatic collection requires an X-approved interface. Use **Share selected X post** or **Import posts** to score user-selected records locally.
+Search results depend on X availability and applicable request limits. When multiple accounts are configured, each collection cycle checks one account’s assigned watchlists. Ranking and duplicate detection are heuristic. The integration cannot retrieve previously liked posts. Long-term everyday usage testing is pending.
 
-- **Simulated** uses local seeded posts for testing. **Replay simulation** schedules fresh fixture IDs. Native toasts require the simulated-notifications opt-in.
+## Local data and privacy
 
-Keep a stopped profile backup before upgrading. Schema 6 preserves historical posts, scores, feedback and alerts. A profile using a retired collector opens with simulation paused. View saved history using the Feed or Notifications source filter. Use `npm run monitor -- cleanup-retired-credentials --confirm` to clear credentials from retired sources.
+On Windows, the default profile is `%LOCALAPPDATA%\X Smart Monitor`. Posts, watchlists, preferences and alert history are stored in SQLite. **The SQLite database is not encrypted at rest.** Saved sign-ins use an isolated browser profile and operating-system credential protection. Opening X, enabling automatic collection, or choosing to load an official embed connects to X.
 
-[Local collection and JSON format](docs/03-collection.md) · [Manual tests](docs/10-manual-testing.md)
+Closing or updating the app preserves the profile. Interactive uninstall offers to erase app-managed history and sign-ins. Independently created backups are managed separately.
 
-### Python setup for twscrape
+## Build from source
 
-Run from the checkout in PowerShell with Python 3.10 or newer.
+Smart Monitor uses Electron, Next.js, React, TypeScript, Fastify, SQLite and a local Python collection worker. To build on Windows x64, use Node.js 24.22.3 or later in the 24.x series.
 
-~~~powershell
-New-Item -ItemType Directory -Force .local\temp | Out-Null
-$env:TEMP = (Resolve-Path .local\temp).Path
-$env:TMP = $env:TEMP
-python -m venv .local\twscrape-venv
-& .\.local\twscrape-venv\Scripts\python.exe -m pip --isolated install --no-cache-dir -r apps\service\python\requirements.txt
-~~~
-
-In **Data sources → Local X Account → Import posts**, select a `.jsonl` file of twscrape post records you have permission to use, up to 50 posts or 60 KB. The import runs locally, applies watchlists and ranking, and creates no notifications.
-
-### Authorized live collection on Windows
-
-Use this launch option only on an account authorized for automated reads through twscrape. Quit an already-running desktop instance from the tray before launching.
-
-~~~powershell
+```powershell
+npm.cmd ci
 npm.cmd run build
-$env:MONITOR_TWSCRAPE_LIVE = '1'
+npm.cmd run desktop:python
 npm.cmd run start -w @monitor/desktop
-~~~
+```
 
-In **Data sources → Local X Account**, sign in, confirm your X profile, and select **Enable collection → Use Local X Account**. Enable a watchlist and use **Start monitoring** in the top bar. The Dashboard and Data Sources show the next scheduled collection and rolling request usage. Change the interval under **Settings → Monitoring and alerts**. Choose **Local X Account** in the Post feed to see available cached previews and open originals on X. Leave the flag unset to use browser sign-in and manual imports alone.
+Run `npm.cmd run typecheck`, `npm.cmd run lint` and `npm.cmd test` to verify the source. Run `npm.cmd run desktop:package -- --verify-stage` to check packaging inputs without building an installer.
 
-The adapter uses the current confirmed Electron session. Request limits are shared across operations in the local profile and survive restarts and reconnects. The app uses one account at a time. Following sync includes up to 100 accounts per day. Live liked-post retrieval is unavailable in the pinned package.
+## Licenses and attribution
 
-The service uses the venv path above. Set `MONITOR_PYTHON` to an absolute interpreter path for a different local Python environment. Desktop packaging stages the worker script with the service. The launcher can use a future bundled interpreter under `resources/python-runtime`, but the current package does not include Python.
-
-## Package and verify
-
-Run `npm run desktop:package -- --publish never` after building on the target OS and architecture. Packages are staged under `release`. Windows uses NSIS, macOS uses DMG and ZIP, and Linux uses AppImage, DEB and RPM. **Quit Smart Monitor** stops the worker the desktop app owns. Configure launch at login from the tray.
-
-~~~sh
-npm run typecheck
-npm run lint
-npm test
-npm run test:desktop:dev
-~~~
-
-Set `PLAYWRIGHT_BROWSERS_PATH` to a workspace cache, then run `npx playwright install chromium` and `npm run test:e2e`. Use `npm run test:desktop` after native packaging and `npm run test:performance` for the local benchmark.
+This repository does not declare a project-wide open-source license. Third-party components retain their own licenses and notices. See [Third-party notices](THIRD-PARTY-NOTICES.md).

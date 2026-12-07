@@ -2,17 +2,25 @@
 
 import {Copy,Pause,Play,Plus,Target,Trash2,X} from 'lucide-react';
 import {useState,type FormEvent} from 'react';
-import type {Rule,Score,Watchlist} from '../../../packages/contracts/index';
+import {defaultIntent,searchIntents,unknownMetrics,type LocalAccount,type Metrics,type Rule,type Settings,type Watchlist,type WatchlistPreview} from '../../../packages/contracts/index';
+import {suggestedRelatedTerms} from '../../../packages/contracts/related-terms';
 import {request} from './client';
 import {Modal,type Run} from './workspace';
+import {FreshnessFields,QualityFields} from './quality-controls';
 
+const sampleCounters=['likes','views','replies','reposts'] as const;
 const fresh=():Rule=>({name:'',mode:'ANY',enabled:true,terms:[{kind:'word',direction:'include',text:'',important:false}],allowedAuthors:[],favoriteAuthors:[],language:null,minEngagement:0,standard:70,immediate:85,cooldownSeconds:300});
 const example=():Rule=>({...fresh(),name:'SQLite releases',mode:'ALL',language:'en',terms:[{kind:'word',direction:'include',text:'SQLite',important:true},{kind:'phrase',direction:'include',text:'release candidate',important:false},{kind:'word',direction:'exclude',text:'hiring',important:false}]});
 function draftFrom(list:Watchlist):Rule {
-  const {name,mode,enabled,terms,allowedAuthors,favoriteAuthors,language,minEngagement,standard,immediate,cooldownSeconds}=list;
-  return {name,mode,enabled,terms,allowedAuthors,favoriteAuthors,language,minEngagement,standard,immediate,cooldownSeconds};
+  const {name,mode,enabled,terms,allowedAuthors,favoriteAuthors,language,minEngagement,standard,immediate,cooldownSeconds,freshness,quality,intent,customIntentTerms,dailyAlertCap,authorCooldownSeconds,accountSlot}=list;
+  return {name,mode,enabled,terms,allowedAuthors,favoriteAuthors,language,minEngagement,standard,immediate,cooldownSeconds,freshness,quality,intent,customIntentTerms,dailyAlertCap,authorCooldownSeconds,accountSlot};
 }
-export function Watchlists({lists,run,busy}:{lists:Watchlist[];run:Run;busy:boolean}) {
+const accountLabel=(account:LocalAccount,index:number)=>account.browser.status==='Connected'?'@'+account.browser.handle:`X account ${index+1}`;
+function watchlistAccount(accounts:LocalAccount[],list:Watchlist){
+  const index=accounts.findIndex(account=>account.id===(list.accountSlot??'default'));
+  return index<0?'Choose an X account in Edit watchlist':accountLabel(accounts[index],index);
+}
+export function Watchlists({lists,accounts,settings,run,busy}:{lists:Watchlist[];accounts:LocalAccount[];settings:Settings;run:Run;busy:boolean}) {
   const [editor,setEditor]=useState<{draft:Rule;list?:Watchlist}|null>(null),[remove,setRemove]=useState<Watchlist|null>(null);
   return <>
     <div className="actions section-actions">
@@ -24,6 +32,7 @@ export function Watchlists({lists,run,busy}:{lists:Watchlist[];run:Run;busy:bool
         <div className="panel-heading"><div><h2>{list.name}</h2><p>{list.matches} matching posts · {list.mode==='ANY'?'Any included term':'All included terms'}</p></div><span className="chip">{list.enabled?'Enabled':'Paused'}</span></div>
         <div className="actions">{list.terms.map(t=><span key={t.direction+t.kind+t.text} className="chip">{t.direction==='exclude'?'Exclude ':''}{t.text}</span>)}</div>
         <p className="subtle">Standard ≥ {list.standard} · Immediate ≥ {list.immediate}</p>
+        {accounts.length>0&&<p className="subtle">{watchlistAccount(accounts,list)}</p>}
         <div className="actions">
           <button className="button" onClick={()=>setEditor({draft:draftFrom(list),list})}>Edit</button>
           <button className="button" disabled={busy} onClick={()=>void run(()=>request('/watchlists/'+list.id,'PATCH',{enabled:!list.enabled},list.revision))}>{list.enabled?<Pause size={15}/>:<Play size={15}/>} {list.enabled?'Pause':'Resume'}</button>
@@ -31,44 +40,88 @@ export function Watchlists({lists,run,busy}:{lists:Watchlist[];run:Run;busy:bool
           <button className="icon-button" aria-label={'Delete '+list.name} onClick={()=>setRemove(list)}><Trash2 size={17}/></button>
         </div>
       </section>)}</div>}
-    {editor&&<Editor initial={editor.draft} existing={editor.list} close={()=>setEditor(null)} done={()=>setEditor(null)} run={run} busy={busy}/>}
+    {editor&&<Editor initial={editor.draft} existing={editor.list} accounts={accounts} settings={settings} close={()=>setEditor(null)} done={()=>setEditor(null)} run={run} busy={busy}/>}
     {remove&&<Modal title="Delete watchlist" close={()=>setRemove(null)}><p>Delete “{remove.name}” and its rules? Other watchlists and alert history are retained.</p>
       <div className="actions"><button className="button" onClick={()=>setRemove(null)}>Cancel</button><button className="button danger" disabled={busy} onClick={async()=>{if(await run(()=>request('/watchlists/'+remove.id,'DELETE',undefined,remove.revision),'Watchlist deleted.'))setRemove(null);}}>Delete watchlist</button></div>
     </Modal>}
   </>;
 }
 
-function Editor({initial,existing,close,done,run,busy}:{initial:Rule;existing?:Watchlist;close:()=>void;done:()=>void;run:Run;busy:boolean}) {
+function Editor({initial,existing,accounts,settings,close,done,run,busy}:{initial:Rule;existing?:Watchlist;accounts:LocalAccount[];settings:Settings;close:()=>void;done:()=>void;run:Run;busy:boolean}) {
   const [draft,setDraft]=useState(initial),[sample,setSample]=useState('SQLite release candidate is ready.'),[sampleAuthor,setSampleAuthor]=useState('releasewatch');
-  const [result,setResult]=useState<{result:Score|null;reason:string|null}|null>(null),[error,setError]=useState('');
+  const [evaluated,setEvaluated]=useState<{key:string;result:WatchlistPreview}|null>(null),[error,setError]=useState('');
+  const [previewing,setPreviewing]=useState(false),[age,setAge]=useState(''),[sampleLanguage,setSampleLanguage]=useState('en');
+  const [metrics,setMetrics]=useState<Metrics>(unknownMetrics);
   const [allowed,setAllowed]=useState(initial.allowedAuthors.join(', ')),[favorites,setFavorites]=useState(initial.favoriteAuthors.join(', '));
+  const [aliases,setAliases]=useState(initial.terms.map(term=>term.relatedTerms?.join(', ')??''));
+  const [cues,setCues]=useState(initial.customIntentTerms?.join(', ')??'');
   const clean=(value:string)=>value.split(',').map(v=>v.trim()).filter(Boolean);
-  const payload={...draft,allowedAuthors:clean(allowed),favoriteAuthors:clean(favorites)};
+  const payload={...draft,allowedAuthors:clean(allowed),favoriteAuthors:clean(favorites),
+    customIntentTerms:draft.intent==='Custom'?clean(cues):undefined,
+    terms:draft.terms.map((term,index)=>({...term,relatedTerms:term.kind==='related'&&clean(aliases[index]).length?clean(aliases[index]):undefined})),
+  };
+  const samplePayload={rule:payload,sample:{text:sample,handle:sampleAuthor||null,language:sampleLanguage||null,
+    ageMinutes:age===''?undefined:Number(age),metrics}};
+  const previewKey=JSON.stringify(samplePayload);
+  const result=evaluated?.key===previewKey?evaluated.result:null;
   const set=<K extends keyof Rule>(key:K,value:Rule[K])=>setDraft({...draft,[key]:value});
   const closeEditor=()=>{if(JSON.stringify(initial)===JSON.stringify(payload)||window.confirm('Discard your unsaved watchlist changes?'))close();};
   const changeTerm=(index:number,patch:Partial<Rule['terms'][number]>)=>set('terms',draft.terms.map((t,i)=>i===index?{...t,...patch}:t));
   const save=async(event:FormEvent)=>{
     event.preventDefault();setError('');
     const okay=await run(async()=>{
-      try {await request(existing?'/watchlists/'+existing.id:'/watchlists',existing?'PATCH':'POST',payload,existing?.revision);}
+      try {await request(existing?'/watchlists/'+existing.id:'/watchlists',existing?'PATCH':'POST',existing?{...payload,
+        freshness:payload.freshness??null,quality:payload.quality??null,dailyAlertCap:payload.dailyAlertCap??null,
+        intent:payload.intent??null,customIntentTerms:payload.customIntentTerms??null,
+        authorCooldownSeconds:payload.authorCooldownSeconds??null,accountSlot:payload.accountSlot??null}:payload,existing?.revision);}
       catch(e){setError((e as Error).message);throw e;}
     },existing?'Watchlist saved.':'Watchlist created.');
     if(okay)done();
   };
+  const preview=async()=>{
+    setError('');setEvaluated(null);setPreviewing(true);
+    try {
+      setEvaluated({key:previewKey,result:await request('/watchlists/preview','POST',samplePayload)});
+    } catch(e){setError((e as Error).message);}
+    finally{setPreviewing(false);}
+  };
   return <Modal title={existing?'Edit watchlist':'New watchlist'} close={closeEditor}>
     <form className="form-stack" onSubmit={save}>
       <div className="form-grid"><label>Name<input required maxLength={80} value={draft.name} onChange={e=>set('name',e.target.value)}/></label>
-        <label>Match mode<select value={draft.mode} onChange={e=>set('mode',e.target.value as Rule['mode'])}><option value="ANY">Any included term</option><option value="ALL">All included terms</option></select></label></div>
+        <label>Match mode<select value={draft.mode} onChange={e=>set('mode',e.target.value as Rule['mode'])}><option value="ANY">Any included term</option><option value="ALL">All included terms</option></select></label>
+        {!!accounts.length&&<label>X account<select required value={accounts.some(account=>account.id===(draft.accountSlot??'default'))?draft.accountSlot??'default':''}
+          onChange={e=>set('accountSlot',e.target.value||undefined)}>
+          <option value="">Choose an account</option>
+          {accounts.map((account,index)=><option key={account.id} value={account.id}>{accountLabel(account,index)}{account.enabled?'':' (disabled)'}</option>)}
+        </select></label>}
+      </div>
       <fieldset><legend>Keyword rules</legend>
         {draft.terms.map((term,index)=><div className="term-row" key={index}>
           <label>Action<select value={term.direction} onChange={e=>changeTerm(index,{direction:e.target.value as typeof term.direction})}><option value="include">Include</option><option value="exclude">Exclude</option></select></label>
-          <label>Type<select value={term.kind} onChange={e=>changeTerm(index,{kind:e.target.value as typeof term.kind})}><option value="word">Word</option><option value="phrase">Phrase</option><option value="hashtag">Hashtag</option></select></label>
+          <label>Type<select value={term.kind} onChange={e=>changeTerm(index,{kind:e.target.value as typeof term.kind})}><option value="word">Word</option><option value="phrase">Phrase</option><option value="hashtag">Hashtag</option><option value="related">Related terms</option></select></label>
           <label>Term<input required maxLength={100} value={term.text} onChange={e=>changeTerm(index,{text:e.target.value})}/></label>
           <label className="check"><input type="checkbox" checked={term.important} disabled={term.direction==='exclude'} onChange={e=>changeTerm(index,{important:e.target.checked})}/> Important</label>
-          <button type="button" className="icon-button" aria-label={'Remove term '+(index+1)} disabled={draft.terms.length===1} onClick={()=>set('terms',draft.terms.filter((_,i)=>i!==index))}><X size={17}/></button>
+          <button type="button" className="icon-button" aria-label={'Remove term '+(index+1)} disabled={draft.terms.length===1} onClick={()=>{
+            set('terms',draft.terms.filter((_,i)=>i!==index));setAliases(aliases.filter((_,i)=>i!==index));
+          }}><X size={17}/></button>
+          {term.kind==='related'&&<label className="related-terms">Related keywords (up to five, comma-separated)
+            <input value={aliases[index]} maxLength={505} placeholder={suggestedRelatedTerms(term.text).join(', ')||'Enter related keywords'}
+              onChange={e=>setAliases(aliases.map((value,i)=>i===index?e.target.value:value))}/>
+            <small className="subtle">Your keywords replace the suggestions. The original term always matches.</small>
+          </label>}
         </div>)}
-        <button type="button" className="button" disabled={draft.terms.length>=32} onClick={()=>set('terms',[...draft.terms,fresh().terms[0]])}><Plus size={16}/> Add term</button>
+        <button type="button" className="button" disabled={draft.terms.length>=32} onClick={()=>{
+          set('terms',[...draft.terms,fresh().terms[0]]);setAliases([...aliases,'']);
+        }}><Plus size={16}/> Add term</button>
       </fieldset>
+      <label>Search intent<select value={draft.intent??''} onChange={e=>set('intent',(e.target.value||undefined) as Rule['intent'])}>
+        <option value="">Topic default · {defaultIntent((draft.quality??settings.quality).profile)}</option>
+        {searchIntents.map(intent=><option key={intent}>{intent}</option>)}
+      </select></label>
+      {draft.intent==='Custom'&&<label>Custom intent cues (comma-separated)
+        <input required value={cues} maxLength={1010} onChange={e=>setCues(e.target.value)}/>
+        <small className="subtle">A post must contain at least one of these words or phrases.</small>
+      </label>}
       <div className="form-grid"><label>Allowed authors<input placeholder="@account, @another" value={allowed} onChange={e=>setAllowed(e.target.value)}/></label>
         <label>Favorite authors<input placeholder="@account, @another" value={favorites} onChange={e=>setFavorites(e.target.value)}/></label>
         <label>Language code<input placeholder="Any language" value={draft.language??''} onChange={e=>set('language',e.target.value||null)}/></label>
@@ -77,10 +130,46 @@ function Editor({initial,existing,close,done,run,busy}:{initial:Rule;existing?:W
         <label>Immediate threshold<input type="number" min={0} max={100} value={draft.immediate} onChange={e=>set('immediate',Number(e.target.value))}/></label>
         <label>Cooldown (seconds)<input type="number" min={0} max={86400} value={draft.cooldownSeconds} onChange={e=>set('cooldownSeconds',Number(e.target.value))}/></label>
         <label className="check"><input type="checkbox" checked={draft.enabled} onChange={e=>set('enabled',e.target.checked)}/> Watchlist enabled</label></div>
+      <details className="explain" open={!!draft.freshness||!!draft.quality||undefined}><summary>Freshness, quality, and alert limits</summary>
+        <label className="check"><input type="checkbox" checked={!!draft.freshness} onChange={e=>set('freshness',e.target.checked?settings.freshness:undefined)}/> Override the global post age</label>
+        {draft.freshness&&<FreshnessFields value={draft.freshness} change={value=>set('freshness',value)}/>}
+        <label className="check"><input type="checkbox" checked={!!draft.quality} onChange={e=>set('quality',e.target.checked?settings.quality:undefined)}/> Override global quality settings</label>
+        {draft.quality&&<QualityFields value={draft.quality} change={value=>set('quality',value)}/>}
+        <div className="form-grid">
+          <label>Daily alert limit<input type="number" min={0} max={1000} placeholder="Use global limit" value={draft.dailyAlertCap??''}
+            onChange={e=>set('dailyAlertCap',e.target.value===''?undefined:Number(e.target.value))}/></label>
+          <label>Author cooldown (seconds)<input type="number" min={0} max={86400} placeholder="No author cooldown" value={draft.authorCooldownSeconds??''}
+            onChange={e=>set('authorCooldownSeconds',e.target.value===''?undefined:Number(e.target.value))}/></label>
+        </div>
+      </details>
       <fieldset><legend>Preview a sample</legend><label>Sample text<textarea value={sample} onChange={e=>setSample(e.target.value)} maxLength={5000}/></label>
         <label>Sample author<input value={sampleAuthor} onChange={e=>setSampleAuthor(e.target.value)} maxLength={30}/></label>
-        <button type="button" className="button" onClick={async()=>{setError('');setResult(null);try{setResult(await request('/watchlists/preview','POST',{rule:payload,sample:{text:sample,handle:sampleAuthor||null}}));}catch(e){setError((e as Error).message);}}}>Test watchlist</button>
-        {result&&<p role="status">{result.result?`Matched · Score ${result.result.score} · ${result.result.matched.join(', ')}`:result.reason}</p>}
+        <details className="explain"><summary>Sample age, language, and engagement</summary>
+          <div className="form-grid">
+            <label>Sample age (minutes)<input type="number" min={0} value={age} onChange={e=>setAge(e.target.value)} placeholder="Unknown"/></label>
+            <label>Sample language<input value={sampleLanguage} onChange={e=>setSampleLanguage(e.target.value)} maxLength={50}/></label>
+            {sampleCounters.map(key=><label key={key}>{key[0].toUpperCase()+key.slice(1)}
+              <input type="number" min={0} value={metrics[key]??''} placeholder="Unknown"
+                onChange={e=>setMetrics({...metrics,[key]:e.target.value===''?null:Number(e.target.value)})}/>
+            </label>)}
+          </div>
+        </details>
+        <button type="button" className="button" disabled={previewing} onClick={preview}>{previewing?'Testing…':'Test watchlist'}</button>
+        {result&&<div role="status">
+          <dl className="fields">
+            <div><dt>Keyword match</dt><dd>{result.keywords.matched?'Matched':'No match'}</dd></div>
+            <div><dt>Matched terms</dt><dd>{result.keywords.terms.length?result.keywords.terms.map(term=>
+              term.related?`${term.matched} (related to ${term.original})`:`${term.original} (original)`).join(', '):'None'}</dd></div>
+            <div><dt>Intent match</dt><dd>{result.intent.status==='match'?'Matched':result.intent.status==='unclear'?'Unclear':'No match'} · {result.intent.reason}</dd></div>
+            <div><dt>Content quality</dt><dd>{result.contentQuality===null?'Quality filter off':`${result.contentQuality} / 100`}</dd></div>
+            <div><dt>Final ranking</dt><dd>{result.result?`${result.result.score} / 100`:'No ranking'}</dd></div>
+            <div><dt>Filtering reasons</dt><dd>{result.filters.join(' · ')||'None'}</dd></div>
+            <div><dt>Engagement used</dt><dd>{sampleCounters.map(key=>`${key[0].toUpperCase()+key.slice(1)} ${result.metrics[key]?.toLocaleString()??'Unknown'}`).join(' · ')}</dd></div>
+            <div><dt>Expected notification eligibility</dt><dd>{result.notification==='ineligible'?'Ineligible':result.notification==='immediate'?'Eligible for immediate alert':'Eligible for standard alert'}</dd></div>
+          </dl>
+          {result.warnings.map(warning=><p className="warning" key={warning.reason}><strong>{warning.reason}.</strong> {warning.detail}</p>)}
+          <p className="subtle">Unavailable in this preview · {result.unavailable.join(' · ')}</p>
+        </div>}
       </fieldset>
       {error&&<p className="banner error" role="alert">{error}</p>}
       <div className="actions"><button type="submit" disabled={busy} className="button primary">Save watchlist</button><button type="button" className="button" onClick={closeEditor}>Cancel</button></div>

@@ -1,6 +1,7 @@
 import {test,expect} from '@playwright/test';
 import {execFileSync} from 'node:child_process';
-import {mkdtempSync,mkdirSync,rmSync} from 'node:fs';
+import {existsSync,mkdtempSync,mkdirSync,readFileSync,rmSync,writeFileSync} from 'node:fs';
+import {fileURLToPath} from 'node:url';
 import {resolve,join} from 'node:path';
 import {Monitor} from '../../apps/service/monitor';
 import {Store} from '../../apps/service/storage';
@@ -11,9 +12,10 @@ let profile:string;
 function cli(...args:string[]) {
   return execFileSync(process.execPath,[resolve('dist/monitor.mjs'),...args],{env:{...process.env,MONITOR_PROFILE:profile},encoding:'utf8',timeout:15_000}).trim();
 }
-test.beforeEach(()=>{
+test.beforeEach(async({context})=>{
   mkdirSync(root,{recursive:true});
   profile=mkdtempSync(join(root,'browser-profile-'));
+  await context.route('**/*',route=>new URL(route.request().url()).hostname==='127.0.0.1'?route.continue():route.abort());
 });
 test.afterEach(async()=>{
   try {
@@ -24,10 +26,17 @@ test.afterEach(async()=>{
 
 test('production launcher, watchlist preview, closed-tab polling, feedback and durable restart',async({page,context},testInfo)=>{
   cli('start');
-  const initial=cli('open','--print');
-  expect(new URL(initial).origin).toBe(new URL(cli('open','--print')).origin);
-  await page.goto(initial);
+  const runtime=JSON.parse(readFileSync(join(profile,'runtime.json'),'utf8'));
+  const launch=await fetch(runtime.origin+'/api/control/bootstrap',{method:'POST',headers:{'x-monitor-control':runtime.token,
+    'Content-Type':'application/json'},body:JSON.stringify({external:true})});
+  const {url}=await launch.json();
+  expect(fileURLToPath(url)).toMatch(/launcher-[\w-]{43}\.html$/);
+  expect(new URL(url).hash).toBe('');
+  await page.route(url,route=>route.continue());
+  await page.goto(url);
   await expect(page.getByRole('heading',{name:'Dashboard'})).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole('button',{name:'Start monitoring'})).toBeVisible();
   await page.getByRole('link',{name:'Settings',exact:true}).click();
   await page.getByRole('checkbox',{name:'Desktop notifications',exact:true}).uncheck();
   await expect(page.getByRole('checkbox',{name:'Allow desktop notifications for simulated posts'})).not.toBeChecked();
@@ -37,7 +46,8 @@ test('production launcher, watchlist preview, closed-tab polling, feedback and d
   await page.getByRole('link',{name:'Watchlists',exact:true}).click();
   await page.getByRole('button',{name:'Use SQLite example'}).click();
   await page.getByRole('button',{name:'Test watchlist'}).click();
-  await expect(page.getByText(/Matched · Score 100/)).toBeVisible();
+  await expect(page.getByText('SQLite (original), release candidate (original)',{exact:true})).toBeVisible();
+  await expect(page.getByText('Final ranking',{exact:true})).toBeVisible();
   await page.getByRole('button',{name:'Save watchlist'}).click();
   await expect(page.getByRole('heading',{name:'SQLite releases'})).toBeVisible();
   await page.close();
@@ -77,6 +87,41 @@ test('production launcher, watchlist preview, closed-tab polling, feedback and d
   await active.screenshot({path:testInfo.outputPath('dashboard-320.png')});
 });
 
+test('watchlist preview shows a related keyword separately from hiring intent and alert eligibility',async({page})=>{
+  cli('start');
+  await page.goto(cli('open','--print'));
+  await page.getByRole('link',{name:'Watchlists',exact:true}).click();
+  await page.getByRole('button',{name:'New watchlist'}).click();
+  await page.getByLabel('Name',{exact:true}).fill('Internships');
+  await page.getByRole('combobox',{name:'Type',exact:true}).selectOption('related');
+  await page.getByLabel('Term',{exact:true}).fill('Internship');
+  await page.getByText('Freshness, quality, and alert limits',{exact:true}).click();
+  await page.getByLabel('Override global quality settings',{exact:true}).check();
+  await page.getByRole('combobox',{name:'Topic profile',exact:true}).selectOption('Jobs and internships');
+  await page.getByRole('combobox',{name:'Quality filter',exact:true}).selectOption('Strict');
+  const sample=page.getByRole('textbox',{name:'Sample text',exact:true});
+  await sample.fill('Wayfair is hiring a Machine Learning Intern in Bangalore. Apply through our official careers page.');
+  await page.getByText('Sample age, language, and engagement',{exact:true}).click();
+  for(const label of ['Likes','Replies','Reposts'])await page.getByRole('spinbutton',{name:label,exact:true}).fill('0');
+  await page.getByRole('button',{name:'Test watchlist'}).click();
+  await expect(page.getByText('intern (related to Internship)',{exact:true})).toBeVisible();
+  await expect(page.getByText('Likes 0 · Views Unknown · Replies 0 · Reposts 0',{exact:true})).toBeVisible();
+  await expect(page.getByText(/Eligible for (immediate|standard) alert/)).toBeVisible();
+  await page.getByRole('spinbutton',{name:'Likes',exact:true}).fill('9000');
+  await page.getByRole('spinbutton',{name:'Views',exact:true}).fill('10000');
+  await page.getByRole('button',{name:'Test watchlist'}).click();
+  await expect(page.getByText(/90% of reported views/)).toBeVisible();
+  await sample.fill('My friend went for an internship and had a terrible experience.');
+  await expect(page.getByText(/90% of reported views/)).toHaveCount(0);
+  await page.getByRole('button',{name:'Test watchlist'}).click();
+  await expect(page.getByText('Internship (original)',{exact:true})).toBeVisible();
+  await expect(page.getByText(/No match · Personal experience/)).toBeVisible();
+  await expect(page.getByText('Ineligible',{exact:true})).toBeVisible();
+  await sample.fill('Guaranteed internship requiring a ₹999 registration fee.');
+  await page.getByRole('button',{name:'Test watchlist'}).click();
+  await expect(page.getByText(/applicant fee or deposit, guaranteed employment or selection/)).toBeVisible();
+});
+
 test('local collection cards show available preview fields and an independent Open on X link',async({page})=>{
   const store=new Store(join(profile,'monitor.sqlite'));
   const now=Date.now(),id='1951234567890123456';
@@ -86,6 +131,11 @@ test('local collection cards show available preview fields and an independent Op
       authorId:'42',displayName:'SQLite News',handle:'sqlite_news',createdAt:now-60_000,observedAt:now,observation:'website:twscrape:fixture',
       kind:'original',language:'en',metrics:{...unknownMetrics,likes:12,replies:0},
       media:[{kind:'photo',url:'https://pbs.twimg.com/media/fixture.png',width:640,height:480,alt:'Release image',durationMs:null}]},[list],now,false,true);
+    const closed='1951234567890123457';
+    new Monitor(store,()=>now).ingest({namespace:'x',id:closed,canonicalId:closed,collector:'session',
+      text:'SQLite engineering internship at Acme. Apply by 2000-01-01 via our careers page.',
+      authorId:'43',displayName:'Expired opening',handle:'acme',createdAt:now-60_000,observedAt:now,
+      observation:'website:twscrape:closed-fixture',kind:'original',language:'en',metrics:unknownMetrics},[list],now,false,true);
   }finally{store.close();}
   await page.goto(cli('open','--print'));
   await page.getByRole('link',{name:'Post feed',exact:true}).click();
@@ -102,6 +152,28 @@ test('local collection cards show available preview fields and an independent Op
   await expect(detail.getByRole('link',{name:'Open on X'})).toBeVisible();
   await detail.getByText('Media (1)').click();
   await expect(detail.getByText(/640 × 480 · Release image/)).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('link',{name:'Settings',exact:true}).click();
+  await expect(page.getByLabel('Post age')).toHaveValue('86400');
+  await expect(page.getByLabel('Quality filter')).toHaveValue('Balanced');
+  await page.getByLabel('Post age').selectOption('3600');
+  await page.getByLabel('Quality filter').selectOption('Custom');
+  await page.getByLabel('Topic profile').selectOption('Jobs and internships');
+  await page.getByText('Advanced quality controls',{exact:true}).click();
+  await page.getByLabel('Minimum quality score').fill('100');
+  await page.getByRole('button',{name:'Save settings',exact:true}).click();
+  await expect(page.getByText('Settings saved.')).toBeVisible();
+  await page.getByRole('link',{name:'Post feed',exact:true}).click();
+  await page.getByRole('combobox',{name:'Source',exact:true}).selectOption('session');
+  await page.getByRole('combobox',{name:'Show',exact:true}).selectOption('filtered');
+  await expect(card.getByText('Insufficient opportunity details')).toBeVisible();
+  const closed=page.locator('.post-row').filter({hasText:'Expired opening'});
+  await expect(closed.getByText('Closed applications')).toBeVisible();
+  await expect(closed.getByRole('button',{name:'Restore to feed'})).toHaveCount(0);
+  await card.getByRole('button',{name:'Restore to feed'}).click();
+  await expect(page.getByText('Post restored to the feed.')).toBeVisible();
+  await page.getByRole('combobox',{name:'Show',exact:true}).selectOption('visible');
+  await expect(card).toBeVisible();
 });
 
 test('small layout shows static mascot when WebGL is unavailable',async({page})=>{
@@ -120,6 +192,69 @@ test('small layout shows static mascot when WebGL is unavailable',async({page})=
   await expect(page.getByRole('link',{name:'Create watchlist'})).toBeVisible();
 });
 
+test('confirmed erasure removes the app recovery copy and revokes the browser session',async({page})=>{
+  const recovery=join(profile,'monitor.sqlite.migration-12345678-1234-4123-8123-123456789012');
+  const independent=join(profile,'user-backup.sqlite');
+  writeFileSync(recovery,'disposable recovery fixture');
+  writeFileSync(independent,'independent fixture');
+  await page.goto(cli('open','--print'));
+  await page.getByRole('link',{name:'Settings',exact:true}).click();
+  await page.getByRole('button',{name:'Review erasure'}).click();
+  await page.getByLabel('Type ERASE to confirm').fill('ERASE');
+  await page.getByRole('button',{name:'Erase profile',exact:true}).click();
+  await expect(page.getByRole('heading',{name:'Local profile erased'})).toBeVisible();
+  expect(existsSync(recovery)).toBe(false);
+  expect(existsSync(independent)).toBe(true);
+  await page.reload();
+  await expect(page.getByRole('heading',{name:'Open your workspace'})).toBeVisible();
+});
+
+test('watchlist editing, form validation, keyboard focus and feed loading recover locally',async({page})=>{
+  await page.goto(cli('open','--print'));
+  await page.getByRole('link',{name:'Watchlists',exact:true}).click();
+  const newList=page.getByRole('button',{name:'New watchlist'});
+  await newList.click();
+  const editor=page.getByRole('dialog',{name:'New watchlist'});
+  await editor.getByRole('button',{name:'Save watchlist'}).click();
+  await expect(editor.locator('input:invalid').first()).toBeFocused();
+  await page.keyboard.press('Escape');
+  await expect(editor).toHaveCount(0);
+  await expect(newList).toBeFocused();
+  await page.getByRole('button',{name:'Use SQLite example'}).click();
+  await page.getByRole('button',{name:'Save watchlist'}).click();
+  const original=page.locator('.watch-card').filter({has:page.getByRole('heading',{name:'SQLite releases',exact:true})});
+  await original.getByRole('button',{name:'Duplicate'}).click();
+  await page.getByRole('button',{name:'Save watchlist'}).click();
+  const copy=page.locator('.watch-card').filter({has:page.getByRole('heading',{name:'SQLite releases copy',exact:true})});
+  await copy.getByRole('button',{name:'Edit'}).click();
+  await page.getByRole('textbox',{name:'Name',exact:true}).fill('SQLite maintenance');
+  await page.getByRole('button',{name:'Save watchlist'}).click();
+  const saved=page.locator('.watch-card').filter({has:page.getByRole('heading',{name:'SQLite maintenance',exact:true})});
+  await saved.getByRole('button',{name:'Pause',exact:true}).click();
+  await expect(saved.getByRole('button',{name:'Resume',exact:true})).toBeVisible();
+  await saved.getByRole('button',{name:'Resume',exact:true}).click();
+  await expect(saved.getByRole('button',{name:'Pause',exact:true})).toBeVisible();
+  await saved.getByRole('button',{name:'Delete SQLite maintenance'}).click();
+  await page.getByRole('dialog',{name:'Delete watchlist'}).getByRole('button',{name:'Delete watchlist'}).click();
+  await expect(saved).toHaveCount(0);
+  let release!:()=>void;
+  const hold=new Promise<void>(resolve=>{release=resolve;});
+  await page.route('**/api/v1/posts?collector=*',async route=>{
+    await hold;
+    return route.fulfill({status:503,json:{error:{message:'Fixture feed unavailable'}}});
+  });
+  try{
+    await page.getByRole('link',{name:'Post feed',exact:true}).click();
+    await expect(page.getByText('Loading posts…',{exact:true})).toBeVisible();
+  }finally{release();}
+  await expect(page.getByText('Fixture feed unavailable')).toBeVisible();
+  await page.unroute('**/api/v1/posts?collector=*');
+  await page.getByRole('combobox',{name:'Show',exact:true}).selectOption('filtered');
+  await expect(page.getByRole('heading',{name:'No filtered posts'})).toBeVisible();
+  await page.setViewportSize({width:390,height:844});
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
+});
+
 test('local source controls validate sharing and import posts from a JSON file',async({page})=>{
   await page.goto(cli('open','--print'));
   await page.getByRole('link',{name:'Watchlists',exact:true}).click();
@@ -132,8 +267,8 @@ test('local source controls validate sharing and import posts from a JSON file',
   await expect(page.getByRole('heading',{name:'Official X API',exact:true})).toHaveCount(0);
   await expect(page.getByRole('heading',{name:'Simulated',exact:true})).toBeVisible();
   await expect(page.getByText('Automatic X collection requires X authorization.',{exact:false})).toBeVisible();
-  await expect(page.getByText('Python worker',{exact:true})).toBeVisible();
-  await expect(page.getByText('Unsupported',{exact:true})).toBeVisible();
+  await expect(page.getByText('Collection engine',{exact:true})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Allow automatic collection'})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'Enable collection'})).toHaveCount(0);
   await expect(page.getByText('Available in the desktop app')).toBeVisible();
   await page.getByRole('button',{name:'Share selected X post'}).click();
@@ -186,4 +321,24 @@ test('local source controls validate sharing and import posts from a JSON file',
   await page.getByRole('button',{name:'Agree and load X embed'}).click();
   await expect(page.frameLocator('iframe[title="Official X post"]').getByText('Fixture widget loaded')).toBeVisible();
   expect(widgetRequests).toBe(1);
+});
+
+test('all six release pages fit a narrow screen and the mobile menu exposes its state',async({page})=>{
+  await page.setViewportSize({width:320,height:680});
+  await page.goto(cli('open','--print'));
+  const pages=[
+    ['Overview','Dashboard'],['Watchlists','Watchlists'],['Post feed','Post feed'],
+    ['Notifications','Notifications'],['Data sources','Data sources'],['Settings','Settings'],
+  ];
+  for(const [link,title] of pages){
+    const menu=page.getByRole('button',{name:'Menu',exact:true});
+    await expect(menu).toHaveAttribute('aria-expanded','false');
+    await menu.click();
+    await expect(menu).toHaveAttribute('aria-expanded','true');
+    await page.getByRole('link',{name:link,exact:true}).first().click();
+    await expect(page.getByRole('heading',{level:1,name:title})).toBeVisible();
+    await expect(menu).toHaveAttribute('aria-expanded','false');
+    await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth)).toBe(320);
+  }
+  await expect(page.getByText('The local history database is not encrypted at rest.',{exact:false})).toBeVisible();
 });

@@ -131,6 +131,44 @@ const migrations = [
     JOIN posts p ON p.namespace=d.namespace AND p.id=d.post_id
     WHERE d.namespace='x' AND json_type(d.metadata,'$.shared')='text';
   `,
+  `
+  CREATE TABLE local_accounts (id TEXT PRIMARY KEY, enabled INTEGER NOT NULL DEFAULT 1 CHECK(enabled IN (0,1)), created_at INTEGER NOT NULL);
+  INSERT INTO local_accounts VALUES ('default',1,0);
+  CREATE TRIGGER local_accounts_limit BEFORE INSERT ON local_accounts
+    WHEN (SELECT count(*) FROM local_accounts)>=5 BEGIN SELECT RAISE(ABORT,'Local account limit'); END;
+  CREATE TABLE account_posts (
+    namespace TEXT,post_id TEXT,slot TEXT REFERENCES local_accounts ON DELETE CASCADE,observed_at INTEGER NOT NULL,first_seen_at INTEGER NOT NULL,
+    PRIMARY KEY(namespace,post_id,slot),FOREIGN KEY(namespace,post_id) REFERENCES posts ON DELETE CASCADE
+  );
+  INSERT INTO account_posts SELECT namespace,post_id,'default',observed_at,observed_at FROM post_sources WHERE collector='session';
+  CREATE TABLE post_quality (
+    namespace TEXT,post_id TEXT,author_id TEXT,content_hash TEXT NOT NULL,signature TEXT NOT NULL,
+    features TEXT NOT NULL,neighbors TEXT NOT NULL,group_key TEXT NOT NULL,seen_at INTEGER NOT NULL,
+    PRIMARY KEY(namespace,post_id),FOREIGN KEY(namespace,post_id) REFERENCES posts ON DELETE CASCADE
+  );
+  CREATE INDEX quality_recent ON post_quality(namespace,seen_at);
+  CREATE INDEX quality_author ON post_quality(namespace,author_id,seen_at);
+  CREATE INDEX quality_signature ON post_quality(namespace,signature);
+  CREATE INDEX quality_group ON post_quality(namespace,group_key);
+  CREATE TABLE quality_links (
+    namespace TEXT,link_hash TEXT,post_id TEXT,seen_at INTEGER NOT NULL,PRIMARY KEY(namespace,link_hash,post_id),
+    FOREIGN KEY(namespace,post_id) REFERENCES posts ON DELETE CASCADE
+  );
+  CREATE INDEX quality_link_recent ON quality_links(namespace,link_hash,seen_at);
+  CREATE TABLE author_quality (
+    namespace TEXT,author_id TEXT,stats TEXT NOT NULL,updated_at INTEGER NOT NULL,created_at INTEGER,post_count INTEGER,
+    PRIMARY KEY(namespace,author_id),FOREIGN KEY(namespace,author_id) REFERENCES authors ON DELETE CASCADE
+  );
+  CREATE TABLE quality_overrides (
+    namespace TEXT,post_id TEXT,PRIMARY KEY(namespace,post_id),FOREIGN KEY(namespace,post_id) REFERENCES posts ON DELETE CASCADE
+  );
+  CREATE TABLE digest_entries (
+    alert_id TEXT REFERENCES notifications ON DELETE CASCADE,position INTEGER,namespace TEXT,post_id TEXT,
+    PRIMARY KEY(alert_id,position),FOREIGN KEY(namespace,post_id) REFERENCES posts ON DELETE CASCADE
+  );
+  ALTER TABLE author_preferences ADD COLUMN trusted INTEGER NOT NULL DEFAULT 0;
+  CREATE INDEX notifications_list_day ON notifications(list_id,local_day);
+  `,
 ];
 
 export const hash = (value:string) => createHash('sha256').update(value).digest('hex');
@@ -188,6 +226,8 @@ export class Store {
   get paused() {return this.value('paused',true);}
   get sources() {return this.all<SourceRow>("SELECT * FROM data_sources WHERE id IN ('session','mock') ORDER BY id");}
   get active() {return this.get<SourceRow>('SELECT * FROM data_sources WHERE active=1')!;}
+  get localAccounts(){return this.all<{id:string;enabled:number;created_at:number}>('SELECT * FROM local_accounts ORDER BY created_at,id');}
+  accountIdentity(slot:string){return slot==='default'?this.sources.find(row=>row.id==='session')?.account_id??null:this.value<string|null>('account:'+slot+':identity',null);}
   deactivate(id:Exclude<CollectorId,'mock'>) {
     if(this.run('UPDATE data_sources SET active=0 WHERE id=? AND active=1',id).changes){
       this.run("UPDATE data_sources SET active=1 WHERE id='mock'");
@@ -261,8 +301,8 @@ export class Store {
     return {rating:row?.rating??null,favorite:!!row?.favorite};
   }
   preferences(source:Source,author:string|null):Preferences {
-    const row=this.get<{muted:number;favorite:number}>('SELECT muted,favorite FROM author_preferences WHERE namespace=? AND author_id=?',source,author);
-    return {muted:!!row?.muted,favorite:!!row?.favorite};
+    const row=this.get<{muted:number;favorite:number;trusted:number}>('SELECT muted,favorite,trusted FROM author_preferences WHERE namespace=? AND author_id=?',source,author);
+    return {muted:!!row?.muted,favorite:!!row?.favorite,...(row?.trusted?{trusted:true}:{})};
   }
   removeX(id:string){
     this.set('blocked:x:'+hash(id),true);
@@ -276,6 +316,9 @@ export class Store {
   provenance(p:Candidate) {
     this.run('INSERT INTO post_sources VALUES (?,?,?,?) ON CONFLICT(namespace,post_id,collector) DO UPDATE SET observed_at=max(observed_at,excluded.observed_at)',
       p.namespace,p.id,p.collector??p.namespace,p.observedAt);
+    if(p.collector==='session')this.run(`INSERT INTO account_posts SELECT ?,?,id,?,? FROM local_accounts WHERE id=?
+      ON CONFLICT(namespace,post_id,slot) DO UPDATE SET observed_at=max(observed_at,excluded.observed_at)`,
+      p.namespace,p.id,p.observedAt,p.observedAt,p.collectionAccount??'default');
   }
   persist(p:Candidate,now:number) {
     if(p.namespace==='x'&&(this.blockedX(p.id)||(p.canonicalId!==p.id&&this.blockedX(p.canonicalId))))return false;
@@ -297,9 +340,17 @@ export class Store {
     this.provenance(p);
     return this.row(p.namespace,p.id)?.observation===p.observation;
   }
-  alert(row:{id:string;namespace:Source;post_id:string|null;list_name:string|null;decision_at:number;kind:Alert['kind'];score:number;read_at:number|null;dispatch_state:string;reason:string}):Alert {
+  alert(row:{id:string;namespace:Source;post_id:string|null;list_name:string|null;decision_at:number;kind:Alert['kind'];score:number;read_at:number|null;dispatch_state:string;reason:string},now=Date.now()):Alert {
+    const entries=row.kind==='digest'?this.all<{namespace:Source;post_id:string}>('SELECT namespace,post_id FROM digest_entries WHERE alert_id=? ORDER BY position',row.id)
+      .flatMap(({namespace,post_id})=>{
+        const record=this.row(namespace,post_id);
+        if(!record)return [];
+        const post=this.post(record,false,now);
+        return [{namespace,id:post_id,title:post.text?.replace(/\s+/g,' ').slice(0,110)||`Post ${post_id}`}];
+      }):undefined;
     return {id:row.id,namespace:row.namespace,postId:row.post_id,listName:row.list_name,decisionAt:row.decision_at,kind:row.kind,
-      score:row.score,readAt:row.read_at,dispatchState:row.dispatch_state,reason:row.reason,originalUrl:canonicalUrl(row.namespace,row.post_id)};
+      score:row.score,readAt:row.read_at,dispatchState:row.dispatch_state,reason:row.reason,originalUrl:canonicalUrl(row.namespace,row.post_id),
+      ...(entries?{entries}:{})};
   }
   jobs(type:string,collector:CollectorId,now:number) {
     return this.all<Job>('SELECT * FROM monitoring_jobs WHERE type=? AND collector=? AND due_at<=? ORDER BY due_at,id LIMIT 25',type,collector,now);

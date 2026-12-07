@@ -9,6 +9,8 @@ export const collectedPost=z.strictObject({
   displayName:z.string().max(200).nullable(),language:z.string().max(35).nullable(),createdAt:z.number().int().nonnegative().nullable(),
   kind:kindSchema,metrics:metricsSchema,observedAt:z.number().int().nonnegative(),observation:z.string().max(200),
   media:z.array(postMediaSchema).max(10).nullable().optional(),
+  authorCreatedAt:z.number().int().nonnegative().nullable().optional(),
+  authorPostCount:z.number().int().nonnegative().nullable().optional(),
 }).refine(post=>post.namespace==='mock'||[post.id,post.canonicalId].every(id=>xPostId.safeParse(id).success));
 
 export type CommitPage = (posts:Candidate[],historical:boolean,key:string,state:unknown)=>void;

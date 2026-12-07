@@ -3,75 +3,52 @@
 import {Database,Radio} from 'lucide-react';
 import Link from 'next/link';
 import {useEffect,useState,type FormEvent} from 'react';
-import {collectorLabel,DEFAULT_POLL_SECONDS,X_MIN_POLL_SECONDS,type BrowserAction,type CollectionCoverage,type MonitorStatus,type RequestUsage,type Settings,type Source,type SourceInfo} from '../../../packages/contracts/index';
-import {label,monitoringLabel,nextCollection,request,timestamp} from './client';
+import {collectorLabel,DEFAULT_POLL_SECONDS,X_MIN_POLL_SECONDS,type BrowserAction,type CollectionCoverage,type LocalAccount,type MonitorStatus,type RequestUsage,type Settings,type Source,type SourceInfo} from '../../../packages/contracts/index';
+import {label,monitoringLabel,nextCollection,request,statusTone,timestamp} from './client';
 import {Mascot} from './mascot/mascot';
 import {Modal,type ProfileSettings,type Run} from './workspace';
+import {FreshnessFields,QualityFields} from './quality-controls';
 
 export function SourcesPage({sources,monitor,reduced,run,busy}:{sources:SourceInfo[];monitor:MonitorStatus;reduced:boolean;run:Run;busy:boolean}) {
-  const [importOpen,setImportOpen]=useState(false),[share,setShare]=useState(false),[remember,setRemember]=useState(false);
+  const [importOpen,setImportOpen]=useState(false),[share,setShare]=useState(false);
+  const [acknowledged,setAcknowledged]=useState(false);
   const local=sources.find(source=>source.id==='session');
   const simulated=sources.find(source=>source.id==='mock');
-  const browserAction=(input:BrowserAction)=>void run(()=>request('/sources/session/browser','POST',input));
   const select=(source:SourceInfo)=>void run(()=>request(`/sources/${source.id}/active`,'PUT'),`Selected ${collectorLabel[source.id]}.`);
   return <div className="stack">
     <div className="grid two">
       {local&&<section className="panel form-stack">
         <div className="panel-heading"><div><h2>Local X Account</h2><p>Sign in directly on X in a separate desktop window.</p></div><span className="stat-icon"><Database size={18}/></span></div>
         <dl className="fields">
-          <div><dt>Browser sign-in</dt><dd>{local.browser?.available?(local.browser.status==='Connected'?'Confirmed by you':local.browser.status):'Available in the desktop app'}</dd></div>
-          <div><dt>Username</dt><dd>{local.account?'@'+local.account:'Awaiting confirmation'}</dd></div>
-          <div><dt>Python worker</dt><dd>{local.pythonWorker??'Unavailable'}</dd></div>
-          <div><dt>Session collection</dt><dd>{local.status}</dd></div>
-          <div><dt>Monitoring state</dt><dd>{local.status==='Unsupported'?(local.browser?.available?'X authorization required':'Desktop app required'):!local.active?'Not selected':monitoringLabel(monitor)}</dd></div>
-          <div><dt>Collection capabilities</dt><dd>{local.capabilities.length?local.capabilities.join(', '):'None available'}</dd></div>
+          <div><dt>Collection engine</dt><dd>{local.pythonWorker?.startsWith('Ready')?'Ready':'Unavailable'}</dd></div>
+          <div><dt>Automatic collection</dt><dd>{local.collectionPermission===false?'Off':local.status==='Unsupported'?'Unavailable':local.status}</dd></div>
+          <div><dt>Monitoring state</dt><dd>{local.collectionPermission===false?'Not enabled':local.status==='Unsupported'?
+            (local.browser?.available?'Collection unavailable':'Desktop app required'):!local.active?'Not selected':monitoringLabel(monitor)}</dd></div>
           <SourceStats source={local} collecting={local.active&&monitor.status==='Collecting'}/>
           <RequestUsageFields usage={local.requestUsage}/>
           <div><dt>Manually saved posts</dt><dd>{local.manualPosts??0}</dd></div>
         </dl>
-        {local.status==='Unsupported'&&<p className="warning">Automatic X collection requires X authorization. The Python worker can process local exports.</p>}
-        {local.status==='Rate limited'&&<p className="warning">Collection is rate limited. See the next scheduled check.</p>}
-        {local.error&&<p className="warning">Collection error: {local.error}</p>}
-        {local.browser?.available&&local.browser.status==='Check required'&&<p className="subtle">Checking the saved local session…</p>}
-        {local.browser?.status==='Profile confirmation required'&&<p>In the X window, choose <strong>Profile</strong>. Confirm below when your profile shows <strong>Edit profile</strong>.</p>}
-        {local.browser?.status==='Authentication required'&&<p className="subtle">Use an email code or password when X offers it. The embedded window cannot complete Sign in with Google.</p>}
-        {local.browser?.status==='Verification required'&&<p className="warning">Complete verification directly in the X window.</p>}
-        {local.browser?.status==='Rate limited'&&<p className="warning">X limited access. Follow the directions shown in the X window.</p>}
-        {local.browser?.status==='Restricted'&&<p className="warning">X denied access. Follow the directions shown in the X window.</p>}
-        {local.browser?.status==='Temporarily unavailable'&&<p className="warning">Check your network and unlock your system credential store if you saved a session.</p>}
-        {local.browser?.available&&<>
-          {local.browser.persistent?<p className="subtle">This browser uses a saved session on this device.</p>:
-            <label className="check"><input type="checkbox" checked={remember} onChange={event=>setRemember(event.target.checked)}/> Remember my sign-in on this device when secure storage is available</label>}
+        {local.status==='Unsupported'&&<p className="warning">Automatic X collection requires X authorization. You can still share or import posts manually.</p>}
+        {local.collectionPermission!==undefined&&<div className="explain form-stack">
+          {local.collectionPermission===false&&<>
+            <p>Enable automatic collection only for accounts X has authorized for automated reads using this integration.</p>
+            <label className="check"><input type="checkbox" checked={acknowledged} onChange={e=>setAcknowledged(e.target.checked)}/>
+              I have permission from X to collect automatically from the accounts I connect.</label>
+          </>}
           <div className="actions">
-            <button className="button primary" disabled={busy} onClick={()=>browserAction({action:'open',remember})}>{local.browser.status==='Disconnected'?'Open X sign-in':'Open X account window'}</button>
-            <button className="button" disabled={busy} onClick={()=>browserAction({action:'check'})}>Check browser session</button>
-            {local.browser.status==='Profile confirmation required'&&
-              <button className="button" disabled={busy} onClick={()=>browserAction({action:'confirm'})}>Confirm my X profile</button>}
-            <button className="button" disabled={busy||local.browser.status==='Disconnected'} onClick={()=>browserAction({action:'disconnect'})}>Disconnect browser</button>
+            <button type="button" className="button" disabled={busy||(!local.collectionPermission&&!acknowledged)} onClick={()=>void run(async()=>{
+              await request('/sources/session/permission','PUT',{enabled:!local.collectionPermission});
+              setAcknowledged(false);
+            },local.collectionPermission?'Automatic X collection turned off.':'Permission saved. Connect an authorized account to continue.')}>
+              {local.collectionPermission?'Turn off automatic collection':'Allow automatic collection'}
+            </button>
           </div>
-        </>}
+        </div>}
+        {local.status==='Rate limited'&&<p className="warning">Collection is rate limited. See the next scheduled check.</p>}
+        {local.error&&<p className="warning">Check the account status below before collecting again.</p>}
+        {local.accounts&&local.browser?.available&&<AccountManager accounts={local.accounts} busy={busy} run={run}/>}
+        {local.browser&&!local.browser.available&&<p className="subtle">Available in the desktop app</p>}
         <div className="actions">
-          {local.browser?.status === 'Connected' &&
-            local.status !== 'Unsupported' && (
-              <button
-                className="button primary"
-                disabled={busy}
-                onClick={() =>
-                  void run(
-                    () => request(
-                      '/sources/session/connect',
-                      'POST'
-                    ),
-                    'Local collection session configured.'
-                  )
-                }
-              >
-                {local.configured
-                  ? 'Reconnect collection'
-                  : 'Enable collection'}
-              </button>
-            )}
-
           {local.configured && (
             <button
               className="button"
@@ -115,6 +92,56 @@ export function SourcesPage({sources,monitor,reduced,run,busy}:{sources:SourceIn
     {share&&<SharePost busy={busy} close={()=>setShare(false)} run={run}/>}
     {importOpen&&<ImportPosts busy={busy} close={()=>setImportOpen(false)} run={run}/>}
   </div>;
+}
+
+function AccountManager({accounts,busy,run}:{accounts:LocalAccount[];busy:boolean;run:Run}){
+  const [remove,setRemove]=useState<LocalAccount|null>(null);
+  return <section className="stack" aria-label="X accounts">
+    <div className="actions"><h3>X accounts ({accounts.length}/5)</h3>
+      <button className="button" disabled={busy||accounts.length>=5} onClick={()=>void run(()=>request('/accounts','POST'))}>Add account</button>
+    </div>
+    {accounts.map((account,index)=><AccountCard key={account.id} account={account} index={index} busy={busy} run={run} remove={()=>setRemove(account)}/>)}
+    {remove&&<Modal title="Remove X account" close={()=>setRemove(null)}>
+      <p>This clears the selected browser session and pauses its assigned watchlists. Collected posts and alerts stay in your local history.</p>
+      <div className="actions"><button type="button" className="button" onClick={()=>setRemove(null)}>Cancel</button>
+        <button type="button" className="button danger" disabled={busy}
+          onClick={async()=>{if(await run(()=>request('/accounts/'+remove.id,'DELETE',{confirm:true}),'X account removed.'))setRemove(null);}}>Remove account</button>
+      </div>
+    </Modal>}
+  </section>;
+}
+
+function AccountCard({account,index,busy,run,remove}:{account:LocalAccount;index:number;busy:boolean;run:Run;remove:()=>void}){
+  const [remember,setRemember]=useState(false);
+  const browser=account.browser,path='/accounts/'+account.id;
+  const legacy=account.id==='default';
+  const action=(input:BrowserAction)=>void run(()=>request(legacy?'/sources/session/browser':path+'/browser','POST',input));
+  return <section className="explain form-stack" aria-label={browser.status==='Connected'?'@'+browser.handle:'X account '+(index+1)}>
+    <h4>{browser.status==='Connected'?'@'+browser.handle:'X account '+(index+1)}</h4>
+    <dl className="fields">
+      <div><dt>Browser sign-in</dt><dd>{browser.status==='Connected'?'Confirmed by you':browser.status}</dd></div>
+      <div><dt>Collection health</dt><dd><span className={`status-pill${statusTone(account.enabled?account.collection:'Disabled')}`}>
+        <span className="dot"/>{!account.enabled?'Disabled':account.collection==='Unsupported'?'Live collection unavailable':account.collection}
+      </span></dd></div>
+    </dl>
+    {browser.status==='Profile confirmation required'&&<p>Open <strong>Profile</strong> in the X window. Confirm when you see <strong>Edit profile</strong>.</p>}
+    {browser.status==='Verification required'&&<p className="warning">Complete verification directly in the X window.</p>}
+    {browser.status==='Connected'&&account.collection==='Reconnect required'&&<p className="warning">Reconnect collection using your saved X sign-in.</p>}
+    {browser.persistent?<p className="subtle">Browser session saved on this device.</p>:
+      <label className="check"><input type="checkbox" checked={remember} onChange={event=>setRemember(event.target.checked)}/> Remember my sign-in on this device</label>}
+    <div className="actions">
+      <button className="button primary" disabled={busy} onClick={()=>action({action:'open',remember})}>{browser.status==='Disconnected'?'Open X sign-in':'Open X account window'}</button>
+      <button className="button" disabled={busy} onClick={()=>action({action:'check'})}>Check browser session</button>
+      {browser.status==='Profile confirmation required'&&<button className="button" disabled={busy} onClick={()=>action({action:'confirm'})}>Confirm my X profile</button>}
+      {browser.status==='Connected'&&account.collection!=='Unsupported'&&account.enabled&&<button className="button" disabled={busy}
+        onClick={()=>void run(()=>request(legacy?'/sources/session/connect':path+'/connect','POST'),'X collection session configured.')}>
+        {account.collection==='Connected'?'Verify collection again':['Session expired','Reconnect required'].includes(account.collection)?'Reconnect collection':'Enable collection'}
+      </button>}
+      <button className="button" disabled={busy||browser.status==='Disconnected'} onClick={()=>action({action:'disconnect'})}>Disconnect browser</button>
+      <button className="button" disabled={busy} onClick={()=>void run(()=>request(path,'PATCH',{enabled:!account.enabled}))}>{account.enabled?'Disable account':'Enable account'}</button>
+      <button className="button danger" disabled={busy} onClick={remove}>Remove account</button>
+    </div>
+  </section>;
 }
 
 function SourceStats({source,collecting}:{source:SourceInfo;collecting:boolean}) {
@@ -198,7 +225,7 @@ function ImportPosts({busy,close,run}:{busy:boolean;close:()=>void;run:Run}) {
   </Modal>;
 }
 
-type Preference = {namespace:Source;id:string;handle:string|null;muted:boolean;favorite:boolean};
+type Preference = {namespace:Source;id:string;handle:string|null;muted:boolean;favorite:boolean;trusted:boolean};
 export function SettingsPage({settings,run,busy,localX}:{settings:ProfileSettings;run:Run;busy:boolean;localX:boolean}) {
   const minimum=localX?X_MIN_POLL_SECONDS:60;
   const [draft,setDraft]=useState({...settings,intervalSeconds:Math.max(minimum,settings.intervalSeconds)}),[important,setImportant]=useState(settings.importantTerms.join(', '));
@@ -215,7 +242,7 @@ export function SettingsPage({settings,run,busy,localX}:{settings:ProfileSetting
       setDraft(result);
     },'Settings saved.');
   }
-  if(erased)return <section className="panel empty"><h2>Local profile erased</h2><p>Run <code>npm run monitor -- open</code> to create a new session.</p></section>;
+  if(erased)return <section className="panel empty"><h2>Local profile erased</h2><p>Reopen Smart Monitor to start a new session.</p></section>;
   return <div className="stack">
     <form className="stack" onSubmit={save}>
       <section className="panel form-stack"><h2>Monitoring and alerts</h2><div className="form-grid">
@@ -224,11 +251,13 @@ export function SettingsPage({settings,run,busy,localX}:{settings:ProfileSetting
         </label>
         <label>Daily notification cap<input type="number" min={0} max={1000} value={draft.dailyCap} onChange={e=>set('dailyCap',+e.target.value)}/></label>
         <label className="check"><input type="checkbox" checked={draft.nativeNotifications} onChange={e=>set('nativeNotifications',e.target.checked)}/> Desktop notifications</label>
+        <label className="check"><input type="checkbox" checked={draft.digest} onChange={e=>set('digest',e.target.checked)}/> Show a daily digest of feed-only matches</label>
         <label className="check"><input type="checkbox" checked={draft.simulatedNotifications} onChange={e=>set('simulatedNotifications',e.target.checked)}/> Allow desktop notifications for simulated posts</label>
         <label className="check"><input type="checkbox" checked={draft.quiet.enabled} onChange={e=>set('quiet',{...draft.quiet,enabled:e.target.checked})}/> Enable quiet hours</label>
         <label>Quiet hours start<input type="time" required value={draft.quiet.start} onChange={e=>set('quiet',{...draft.quiet,start:e.target.value})}/></label>
         <label>Quiet hours end<input type="time" required value={draft.quiet.end} onChange={e=>set('quiet',{...draft.quiet,end:e.target.value})}/></label>
-        <label>IANA time zone<input required value={draft.quiet.zone} onChange={e=>set('quiet',{...draft.quiet,zone:e.target.value})}/></label>
+        <label>Alert time zone<input required value={draft.quiet.zone} onChange={e=>set('quiet',{...draft.quiet,zone:e.target.value})}/>
+          <small>Use a region and city, such as Asia/Kolkata, or UTC.</small></label>
       </div><button type="button" className="button" disabled={busy} onClick={()=>void run(async()=>{
         setNotificationTest('');
         const {result}=await request<{result:string}>('/notifications/test','POST');
@@ -236,6 +265,10 @@ export function SettingsPage({settings,run,busy,localX}:{settings:ProfileSetting
       })}>Send test notification</button>
       {notificationTest&&<p role="status">{notificationTest}</p>}
       <p className="subtle">If you don’t see a banner, check the system’s notification permission for Smart Monitor and turn off Do Not Disturb temporarily.</p></section>
+      <section className="panel form-stack"><h2>Freshness and quality</h2>
+        <FreshnessFields value={draft.freshness} change={value=>set('freshness',value)}/>
+        <QualityFields value={draft.quality} change={value=>set('quality',value)}/>
+      </section>
       <section className="panel form-stack"><h2>Relevance weights</h2><div className="form-grid">{Object.entries(draft.weights).map(([key,value])=><label key={key}>{label(key)}<input type="number" min={key==='term'?1:0} max={100} value={value} onChange={e=>set('weights',{...draft.weights,[key]:+e.target.value})}/></label>)}</div>
         <label>Important terms, separated by commas<input value={important} onChange={e=>setImportant(e.target.value)}/></label>
       </section>
@@ -243,21 +276,23 @@ export function SettingsPage({settings,run,busy,localX}:{settings:ProfileSetting
         <label>Retention (days)<input type="number" min={1} max={90} value={draft.retentionDays} onChange={e=>set('retentionDays',+e.target.value)}/></label>
         <label className="check"><input type="checkbox" checked={draft.reduceMotion} onChange={e=>set('reduceMotion',e.target.checked)}/> Reduce motion</label></div>
         <label className="check"><input type="checkbox" checked={draft.officialEmbeds} onChange={e=>set('officialEmbeds',e.target.checked)}/> Offer official X embeds on request, where authorized</label>
-        <p className="subtle">Login launch is managed through the packaged desktop tray.</p>
+        <p className="subtle">Use the Smart Monitor system tray menu to start the app when you sign in.</p>
+        <p className="subtle">Posts and watchlists are saved on this device. The local history database is not encrypted at rest.</p>
         <div><button className="button primary" type="submit" disabled={busy}>Save settings</button></div>
       </section>
     </form>
     <section className="panel form-stack"><h2>Author preferences</h2>{feedback&&<p className="warning">{feedback}</p>}
-      {!authors.length?<p className="subtle">Favorite or mute an author from their post details.</p>:authors.map(author=><div className="preference-row" key={author.namespace+author.id}><strong>{author.handle?'@'+author.handle:author.id}</strong><span className="subtle">{author.namespace==='mock'?'Simulated':'X'}</span>
-        <div className="actions">{(['favorite','muted'] as const).map(key=><button key={key} className="button" aria-pressed={author[key]} disabled={busy} onClick={()=>void run(async()=>{
-          await request(`/authors/${author.namespace}/${author.id}/preferences`,'PUT',{favorite:author.favorite,muted:author.muted,[key]:!author[key]});
+      {!authors.length?<p className="subtle">Trust, favorite, or mute an author from their post details.</p>:authors.map(author=><div className="preference-row" key={author.namespace+author.id}><strong>{author.handle?'@'+author.handle:author.id}</strong><span className="subtle">{author.namespace==='mock'?'Simulated':'X'}</span>
+        <div className="actions">{(['favorite','muted','trusted'] as const).map(key=><button key={key} className="button" aria-pressed={author[key]} disabled={busy} onClick={()=>void run(async()=>{
+          await request(`/authors/${author.namespace}/${author.id}/preferences`,'PUT',{favorite:author.favorite,muted:author.muted,trusted:author.trusted,[key]:!author[key]});
           setAuthors(await request('/authors/preferences'));
-        })}>{key==='favorite'?(author.favorite?'Remove favorite':'Favorite'):(author.muted?'Unmute':'Mute')}</button>)}</div></div>)}
+        })}>{key==='favorite'?(author.favorite?'Remove favorite':'Favorite'):key==='trusted'?(author.trusted?'Remove trust':'Trust'):(author.muted?'Unmute':'Mute')}</button>)}</div></div>)}
     </section>
     <section className="panel form-stack"><h2>Erase local profile</h2><p className="subtle">Remove this profile’s watchlists, posts, notifications, preferences, and saved X credentials.</p>
       <div><button className="button danger" onClick={()=>void run(async()=>setErase(await request('/data/erase-preview','POST')))}>Review erasure</button></div>
     </section>
     {erase&&<Modal title="Erase local profile" close={()=>{setErase(null);setConfirmation('');}}><p>{erase.posts} posts and {erase.lists} watchlists in <code>{erase.profile}</code>.</p>
+      <p>Erasure also removes Smart Monitor’s migration recovery copies in this profile.</p>
       <label>Type ERASE to confirm<input value={confirmation} onChange={e=>setConfirmation(e.target.value)}/></label>
       <div className="actions section-actions"><button className="button danger" disabled={confirmation!=='ERASE'} onClick={async()=>{
         try {await request('/data/erase','POST',{nonce:erase.nonce,confirm:'ERASE'});setErase(null);setErased(true);}

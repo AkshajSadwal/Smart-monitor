@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict';
+import {mkdtempSync,rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
 import test from 'node:test';
 import {createApi} from '../apps/service/api';
+import type {CollectionDiagnostics} from '../apps/service/collection-diagnostics';
 import {type Vault} from '../apps/service/credential-store';
+import type {CollectionCredentials} from '../apps/service/desktop-ipc';
+import {LocalAccounts} from '../apps/service/local-accounts';
 import {Monitor} from '../apps/service/monitor';
 import {Store} from '../apps/service/storage';
 import {twscrapeDriver} from '../apps/service/twscrape-driver';
@@ -19,15 +25,28 @@ function credentials(){
   return {vault,values};
 }
 
+test('disconnect clears the slot grant even after a crash before SQLite recorded the connection',async()=>{
+  const store=new Store(':memory:'),{vault,values}=credentials();
+  try{
+    values.set('website-grant','orphaned-fixture-binding');
+    store.run("UPDATE data_sources SET account_id='56' WHERE id='session'");
+    store.run("INSERT INTO account_relationships VALUES ('session','56','12','following',1,?),('session','57','12','following',1,?)",initial,initial);
+    await new WebsiteSession(store,vault).disconnect();
+    assert.equal(values.size,0);
+    assert.deepEqual(store.all('SELECT account_id FROM account_relationships'),[{account_id:'57'}]);
+  }finally{store.close();}
+});
+
 test('twscrape binds the confirmed account, ingests search, and schedules following and engagement independently',async()=>{
   const store=new Store(':memory:'),{vault,values}=credentials();
-  let now=initial,fingerprint='a'.repeat(64);
+  let now=initial,fingerprint='a'.repeat(64),profileId='56',browserDeadline=initial+86_400_000;
   const operations:string[]=[];
+  const failures:Parameters<CollectionDiagnostics>[]=[];
   const driver=twscrapeDriver({async live(operation,_db,account,options){
     operations.push(operation);
     assert.equal(account.handle,'fixture');
     switch(operation){
-      case 'profile':return {status:200,id:'56',handle:'fixture'};
+      case 'profile':return {status:200,id:profileId,handle:'fixture'};
       case 'search':
         assert.equal((options as {query:string}).query,'sqlite OR "release candidate"');
         return {status:200,items:[{...candidate,namespace:'x',media:null}]};
@@ -37,8 +56,8 @@ test('twscrape binds the confirmed account, ingests search, and schedules follow
       case 'lookup':return {status:200,items:[{...candidate,namespace:'x',metrics:{...candidate.metrics,likes:81},media:null}]};
       default:throw new Error(operation);
     }
-  }},'fixture',async()=>({status:'Connected',handle:'fixture',expiresAt:initial+86_400_000,fingerprint,authToken:'fixture-token',csrfToken:'fixture-csrf'}));
-  const connection=new WebsiteSession(store,vault,driver,()=>now);
+  }},'fixture',async()=>({status:'Connected',handle:'fixture',expiresAt:browserDeadline,fingerprint,authToken:'fixture-token',csrfToken:'fixture-csrf'}));
+  const connection=new WebsiteSession(store,vault,driver,()=>now,'default',false,(...event)=>failures.push(event));
   const monitor=new Monitor(store,()=>now,async()=>'submitted',undefined,connection);
   store.saveList(watchlist.parse({name:'SQLite',terms:[{kind:'word',text:'SQLite',direction:'include'},
     {kind:'phrase',text:'release candidate',direction:'include'}]}),now);
@@ -59,10 +78,110 @@ test('twscrape binds the confirmed account, ingests search, and schedules follow
     assert.equal((await connection.lookup!([candidate],now,signal)).posts[0].metrics.likes,81);
     assert.equal((await connection.lookup!([candidate],now+1,signal)).posts.length,0);
     fingerprint='b'.repeat(64);
+    browserDeadline+=86_400_000;
+    assert.equal(await connection.collect(store.lists,now,signal,posts=>assert.equal(posts.length,1)),true);
+    assert.deepEqual(failures,[['grant','grant-binding-renewed',200]]);
+    assert.deepEqual(operations,['profile','search','following','lookup','profile','search']);
+    assert.deepEqual(JSON.parse(values.get('website-grant')!),[fingerprint,'56']);
+    assert.equal(connection.state.expiresAt,initial+86_400_000);
+    now+=120_000;
+    fingerprint='c'.repeat(64);
+    profileId='88';
     assert.equal(await connection.collect(store.lists,now,signal,()=>assert.fail()),false);
-    assert.equal(connection.state.status,'Session expired');
-    assert.deepEqual(operations,['profile','search','following','lookup']);
+    assert.equal(connection.state.status,'Reconnect required');
+    assert.deepEqual(failures.at(-1),['search','profile-mismatch',409]);
+    assert.deepEqual(operations.slice(-2),['search','profile']);
+    assert.deepEqual(JSON.parse(values.get('website-grant')!),['b'.repeat(64),'56']);
   }finally{await monitor.stop();store.close();}
+});
+
+test('saved slots resume independently after restart and only a rejected grant expires',async()=>{
+  const directory=mkdtempSync(join(tmpdir(),'x-monitor-accounts-'));
+  const path=join(directory,'monitor.sqlite');
+  let store=new Store(path),time=initial,second:string;
+  const first=credentials(),other=credentials();
+  const failures:[string,...Parameters<CollectionDiagnostics>][]=[];
+  const searches:string[]=[];
+  const profiles:string[]=[];
+  let secondFingerprint='b'.repeat(64),secondReply:CollectionCredentials|undefined,firstRejected=false;
+  function session(slot:string){
+    const primary=slot==='default',handle=primary?'first':'second',id=primary?'56':'57';
+    const vault=primary?first.vault:other.vault;
+    const driver=twscrapeDriver({async live(operation,_db,account,options){
+      assert.equal(account.handle,handle);
+      if(operation==='profile'){profiles.push(slot);return {status:200,id,handle};}
+      assert.equal(operation,'search');
+      assert.equal((options as {accountId:string}).accountId,id);
+      searches.push(slot);
+      if(primary&&firstRejected)return {status:401,reason:'upstream-auth-rejected'};
+      return {status:200,items:[{...candidate,namespace:'x',media:null}]};
+    }},path,async()=>{
+      assert.equal(accounts.remembered(slot),true);
+      return (!primary&&secondReply)||{status:'Connected',handle,expiresAt:initial+86_400_000,
+        fingerprint:primary?'a'.repeat(64):secondFingerprint,authToken:'private-auth-fixture',csrfToken:'private-csrf-fixture'};
+    });
+    return new WebsiteSession(store,vault,driver,()=>time,slot,true,(...event)=>failures.push([slot,...event]));
+  }
+  const browser=async(_action:unknown,_remembered:boolean,slot:string):Promise<BrowserAccount>=>
+    ({status:'Connected',persistent:true,handle:slot==='default'?'first':'second'});
+  let accounts=new LocalAccounts(store,session,browser,undefined,()=>time);
+  try{
+    second=accounts.add(time).id;
+    const lists=['default',second].map((slot,index)=>store.saveList(watchlist.parse({
+      name:'Slot '+index,accountSlot:slot,terms:[{kind:'word',text:'SQLite',direction:'include'}],
+    }),time));
+    for(const slot of ['default',second]){
+      await accounts.browser(slot,{action:'check'});
+      await accounts.connect(slot,signal);
+    }
+    store.close();
+    secondFingerprint='c'.repeat(64);
+    store=new Store(path);
+    accounts=new LocalAccounts(store,session,browser,undefined,()=>time);
+    assert.deepEqual(accounts.accounts.map(account=>[account.id,account.browser.status,account.collection]),
+      [['default','Check required','Connected'],[second,'Check required','Connected']]);
+    const committed:string[]=[];
+    const commit=(items:Candidate[])=>committed.push(...items.map(item=>item.collectionAccount!));
+    assert.ok(await accounts.collect(lists,time,signal,commit));
+    time+=300_000;
+    assert.ok(await accounts.collect(lists,time,signal,commit));
+    assert.deepEqual(committed,['default',second]);
+    assert.deepEqual(profiles,['default',second,second]);
+    assert.deepEqual(JSON.parse(other.values.get('website-grant')!),[secondFingerprint,'57']);
+    assert.deepEqual(JSON.parse(first.values.get('website-grant')!),['a'.repeat(64),'56']);
+    time+=300_000;
+    firstRejected=true;
+    assert.equal(await accounts.collect(lists,time,signal,commit),false);
+    assert.equal(accounts.accounts[0].collection,'Session expired');
+    assert.equal(accounts.accounts[1].collection,'Connected');
+    time+=300_000;
+    assert.ok(await accounts.collect(lists,time,signal,commit));
+    assert.equal(accounts.state.status,'Connected');
+    time+=300_000;
+    secondReply={status:'Authentication required',reason:'browser-csrf-missing'};
+    assert.equal(await accounts.collect(lists,time,signal,commit),false);
+    assert.equal(accounts.accounts[1].collection,'Reconnect required');
+    assert.deepEqual(searches,['default',second,'default',second]);
+    assert.deepEqual(failures,[[second,'grant','grant-binding-renewed',200],['default','search','upstream-auth-rejected',401],
+      [second,'search','browser-csrf-missing',409]]);
+    assert.doesNotMatch(JSON.stringify(failures),/private-(auth|csrf)-fixture/);
+    store.close();
+    store=new Store(path);
+    accounts=new LocalAccounts(store,session,browser,undefined,()=>time);
+    assert.deepEqual(accounts.accounts.map(account=>account.collection),['Session expired','Reconnect required']);
+    assert.equal(accounts.nextAllowedAt,Infinity);
+    store.set('website:state',{status:'Session expired',handle:'first',expiresAt:initial+86_400_000});
+    assert.equal(accounts.accounts[0].collection,'Reconnect required');
+    assert.equal(accounts.nextAllowedAt,Infinity);
+    store.set('website:state',{status:'Connected',handle:'first',expiresAt:initial+86_400_000});
+    time=initial+86_400_000;
+    assert.equal(accounts.accounts[0].collection,'Session expired');
+    assert.equal(accounts.nextAllowedAt,Infinity);
+    assert.deepEqual(failures.at(-1),['default','grant','grant-deadline',401]);
+  }finally{
+    store.close();
+    rmSync(directory,{force:true,recursive:true});
+  }
 });
 
 test('live feed returns verified twscrape previews and preserves the cache policy on identical observations',async()=>{
@@ -80,7 +199,7 @@ test('live feed returns verified twscrape previews and preserves the cache polic
     monitor.ingest(historical,[list],now,false,true);
     const boot=await api.inject({method:'POST',url:'/api/control/bootstrap',headers:{host,'x-monitor-control':'fixture-control'},payload:{}});
     const session=await api.inject({method:'POST',url:'/api/v1/session',headers:{host,origin},payload:{nonce:new URL(boot.json().url).hash.slice(6)}});
-    const headers={host,origin,cookie:String(session.headers['set-cookie']).split(';')[0]};
+    const headers={host,origin,cookie:String(session.headers['set-cookie']).split(';')[0],'x-monitor-csrf':session.json().csrf};
     const feed=(await api.inject({url:'/api/v1/posts?collector=session',headers})).json().items;
     const result=feed.find((post:Candidate)=>post.id===live.id);
     assert.equal(result.preview,'local-collection');

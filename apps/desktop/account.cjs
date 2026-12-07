@@ -4,8 +4,10 @@ const {readFile,rename,rm,writeFile}=require('node:fs/promises');
 
 const origin='https://x.com';
 const signIn=origin+'/i/flow/login';
-const savedPartition='persist:smart-monitor-x-account';
-const temporaryPartition='smart-monitor-x-account';
+function accountPartition(slot,persistent){
+  const suffix=slot==='default'?'':'-'+slot;
+  return (persistent?'persist:':'')+'smart-monitor-x-account'+suffix;
+}
 const siteRoutes=new Set(['about','account','bookmarks','communities','compose','explore','home','i','jobs','login','logout',
   'messages','notifications','premium','search','settings','signup','tos','privacy']);
 
@@ -36,10 +38,9 @@ function profileHandle(target){
 
 const fingerprintOf=value=>createHash('sha256').update('smart-monitor-x-session-v1\0').update(value).digest('hex');
 
-function browserAccount(identityPath,onStatus){
+function browserAccount(identityPath,onStatus,slot='default'){
   let current,accountWindow,transientStatus,identity,seenCookie=false,updateTimer,expiryTimer;
   let operations=Promise.resolve();
-  const prepared=new WeakSet();
   const result=(status,persistent)=>({status,persistent,...(status==='Connected'?{handle:identity.handle}:{})});
   function serialized(work){
     const next=operations.then(work);
@@ -88,17 +89,22 @@ function browserAccount(identityPath,onStatus){
     if(decrypted.shouldReEncrypt)await saveIdentity(identity);
   }
   function prepare(persistent){
-    const context=session.fromPartition(persistent?savedPartition:temporaryPartition,{cache:false});
-    if(prepared.has(context))return {context,persistent};
-    prepared.add(context);
+    const context=session.fromPartition(accountPartition(slot,persistent),{cache:false});
     context.setPermissionRequestHandler((_content,_permission,respond)=>respond(false));
     context.setPermissionCheckHandler(()=>false);
-    context.on('will-download',event=>event.preventDefault());
+    const denyDownload=event=>event.preventDefault();
+    context.on('will-download',denyDownload);
     context.webRequest.onBeforeRequest((details,done)=>done({cancel:!allowedResource(details)}));
-    context.cookies.on('changed',(_event,cookie)=>{
+    const cookieChanged=(_event,cookie)=>{
       if(current?.context===context&&cookie.name==='auth_token')publishSoon();
-    });
-    return {context,persistent};
+    };
+    context.cookies.on('changed',cookieChanged);
+    return {context,persistent,release(){
+      clearTimeout(updateTimer);
+      clearTimeout(expiryTimer);
+      context.cookies.off('changed',cookieChanged);
+      context.off('will-download',denyDownload);
+    }};
   }
   async function check(remembered,confirm=false){
     if(!current&&remembered){
@@ -143,8 +149,9 @@ function browserAccount(identityPath,onStatus){
     const persistent=(remember||remembered)&&await canPersist();
     if(remembered&&!persistent)return result('Temporarily unavailable',true);
     if(current&&current.persistent!==persistent){
-      await current.context.clearStorageData();
+      await current.context.clearData();
       await clearIdentity();
+      current.release();
       seenCookie=false;
     }
     if(!current||current.persistent!==persistent)current=prepare(persistent);
@@ -183,14 +190,15 @@ function browserAccount(identityPath,onStatus){
 
   async function disconnect(remembered){
     accountWindow?.destroy();
-    const saved=remembered&&!current?.persistent?session.fromPartition(savedPartition):undefined;
+    const saved=remembered&&!current?.persistent?session.fromPartition(accountPartition(slot,true)):undefined;
     for(const context of new Set([current?.context,saved].filter(Boolean))){
-      await context.clearStorageData();
-      await context.clearCache();
+      await context.closeAllConnections();
+      await context.clearData();
       await context.cookies.flushStore();
     }
     await rm(identityPath,{force:true});
-    clearTimeout(expiryTimer);
+    await rm(identityPath+'.tmp',{force:true});
+    current?.release();
     current=undefined;
     transientStatus=undefined;
     seenCookie=false;
@@ -207,13 +215,15 @@ function browserAccount(identityPath,onStatus){
     const read=async name=>(await current.context.cookies.get({url:origin,name,secure:true})).filter(cookie=>
       /^[!-~]{1,1024}$/.test(cookie.value)&&(cookie.expirationDate===undefined||cookie.expirationDate*1000>now));
     const [auth,csrf]=await Promise.all([read('auth_token'),read('ct0')]);
-    if(auth.length!==1||csrf.length!==1||fingerprintOf(auth[0].value)!==identity.fingerprint)
-      return {status:'Authentication required'};
+    const reason=auth.length===0?'browser-auth-missing':auth.length>1?'browser-auth-ambiguous':
+      fingerprintOf(auth[0].value)!==identity.fingerprint?'browser-auth-changed':
+      csrf.length===0?'browser-csrf-missing':csrf.length>1?'browser-csrf-ambiguous':undefined;
+    if(reason)return {status:'Authentication required',reason};
     return {status:'Connected',handle:state.handle,fingerprint:identity.fingerprint,authToken:auth[0].value,
       csrfToken:csrf[0].value,expiresAt:Math.floor(Math.min(auth[0].expirationDate===undefined?Infinity:auth[0].expirationDate*1000,now+30*86_400_000))};
   });
   return controller;
 }
 
-module.exports={browserAccount,xNavigation,allowedResource};
+module.exports={browserAccount,accountPartition,xNavigation,allowedResource};
 
