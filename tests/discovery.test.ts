@@ -153,6 +153,7 @@ test('author profiles learn from observed repetition and explicit trust without 
 
 test('filtered review restores explicit feedback, while dates and quality still govern alerts',async()=>{
   const store=new Store(':memory:');
+  store.set('preferences',{...defaults,nativeNotifications:false});
   let time=now;
   const monitor=new Monitor(store,()=>time);
   const {api,setOrigin}=createApi(monitor,{profile:'test',controlToken:'control',stop:()=>{},erase:async()=>{}});
@@ -168,6 +169,7 @@ test('filtered review restores explicit feedback, while dates and quality still 
     for(const post of [match,low,stale])monitor.ingest(post,[primary],now,false,false);
     await monitor.tick();
     assert.equal(store.count('SELECT count(*) n FROM notifications'),1);
+    assert.equal(store.count("SELECT count(*) n FROM notifications WHERE dispatch_state='disabled'"),1);
     assert.equal(store.matches('x',stale.id)[0].quality?.filtered,'Older than your selected date limit');
     const boot=await api.inject({method:'POST',url:'/api/control/bootstrap',headers:{host,'x-monitor-control':'control'},payload:{}});
     const session=await api.inject({method:'POST',url:'/api/v1/session',headers:{host,origin},payload:{nonce:new URL(boot.json().url).hash.slice(6)}});
