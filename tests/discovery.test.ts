@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import {readFileSync} from 'node:fs';
 import {createRequire} from 'node:module';
 import test from 'node:test';
+import {fileURLToPath} from 'node:url';
+import {compileFunction} from 'node:vm';
 import {defaultQuality,defaults,freshnessCutoff,isFresh,unknownMetrics,watchlist,type Candidate} from '../packages/contracts/index';
 import {createApi} from '../apps/service/api';
 import type {Vault} from '../apps/service/credential-store';
@@ -34,8 +37,13 @@ test('freshness uses publication time and inclusive offset-aware boundaries',()=
 });
 
 test('five saved accounts use isolated browser partitions and collect only assigned work',async()=>{
-  const require=createRequire(import.meta.url);
-  const {accountPartition}=require('../apps/desktop/account.cjs') as {accountPartition:(id:string,saved:boolean)=>string};
+  const accountFile=new URL('../apps/desktop/account.cjs',import.meta.url);
+  const require=createRequire(accountFile);
+  const accountModule={exports:{} as {accountPartition:(id:string,saved:boolean)=>string}};
+  // Loading the npm Electron entry point in a Node test can download the desktop runtime.
+  const loadAccount=compileFunction(readFileSync(accountFile,'utf8'),['require','module'],{filename:fileURLToPath(accountFile)});
+  loadAccount((name:string)=>name==='electron'?{}:require(name),accountModule);
+  const {accountPartition}=accountModule.exports;
   const store=new Store(':memory:');
   const credentials=new Map<string,string>(),calls:{slot:string;lists:string[]}[]=[];
   const browserEvents:{slot:string;remembered:boolean;action:string}[]=[];
