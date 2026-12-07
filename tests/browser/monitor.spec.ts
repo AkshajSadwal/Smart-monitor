@@ -55,7 +55,9 @@ test('production launcher, watchlist preview, closed-tab polling, feedback and d
   let active=await context.newPage();
   await active.goto(cli('open','--print'));
   await expect(active.getByText(/SQLite release candidate is ready/)).toBeVisible();
-  await expect(active.locator('.robot-stage canvas')).toHaveAttribute('data-fur-strands',/^(1800|5000)$/);
+  const mascot=active.locator('.robot-stage');
+  await mascot.scrollIntoViewIfNeeded();
+  await expect(mascot.locator('canvas')).toHaveAttribute('data-fur-strands',/^(1800|5000)$/,{timeout:12_000});
   await active.screenshot({path:testInfo.outputPath('dashboard-desktop.png')});
   await active.getByRole('button',{name:/SQLite release candidate is ready/}).click();
   await expect(active.getByRole('dialog',{name:'Post details'})).toBeVisible();

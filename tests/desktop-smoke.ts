@@ -16,6 +16,8 @@ const mac=process.platform==='darwin';
 const macFolder=process.arch==='arm64'?'mac-arm64':'mac';
 const packaged=resolve(process.env.MONITOR_DESKTOP_RELEASE??'release',windows?'win-unpacked':mac?join(macFolder,'Smart Monitor.app','Contents'):'linux-unpacked');
 const resource=join(packaged,mac?'Resources':'resources');
+// The dashboard opens after the application's 20-second worker readiness window.
+const firstWindowTimeout=30_000;
 const env:Record<string,string>={...Object.fromEntries(Object.entries(process.env).filter((entry):entry is [string,string]=>entry[1]!==undefined)),
   MONITOR_PROFILE:profile,MONITOR_DESKTOP_SMOKE:'1',npm_node_execpath:process.execPath};
 if(windows&&!development){
@@ -82,7 +84,7 @@ try {
   if(!existsSync(executablePath))throw new Error('Build the native desktop package before running its smoke test.');
   instance=await electron.launch({executablePath,args:development?[resolve('apps/desktop')]:[],env,timeout:60_000});
   await protectNetwork(instance);
-  const original=await instance.firstWindow({timeout:15_000});
+  const original=await instance.firstWindow({timeout:firstWindowTimeout});
   await expect(original.getByRole('heading',{name:'Dashboard'})).toBeVisible();
   await expect(original.getByRole('button',{name:'Start monitoring'})).toBeVisible({timeout:15_000});
   let reopened=original;
@@ -186,7 +188,7 @@ try {
     instance=await electron.launch({executablePath,args:development?[resolve('apps/desktop')]:[],env,timeout:60_000});
     await protectNetwork(instance);
     await routeAccount(instance);
-    reopened=await instance.firstWindow({timeout:15_000});
+    reopened=await instance.firstWindow({timeout:firstWindowTimeout});
     await reopened.getByRole('link',{name:'Data sources',exact:true}).click();
     await expect(reopened.getByText('@fixture_user',{exact:true})).toBeVisible();
     await expect(reopened.getByRole('button',{name:'Confirm my X profile'})).toHaveCount(0);
