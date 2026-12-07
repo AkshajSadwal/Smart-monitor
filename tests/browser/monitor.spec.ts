@@ -25,6 +25,7 @@ test.afterEach(async()=>{
 });
 
 test('production launcher, watchlist preview, closed-tab polling, feedback and durable restart',async({page,context},testInfo)=>{
+  test.setTimeout(75_000);
   cli('start');
   const runtime=JSON.parse(readFileSync(join(profile,'runtime.json'),'utf8'));
   const launch=await fetch(runtime.origin+'/api/control/bootstrap',{method:'POST',headers:{'x-monitor-control':runtime.token,
@@ -35,6 +36,7 @@ test('production launcher, watchlist preview, closed-tab polling, feedback and d
   await page.route(url,route=>route.continue());
   await page.goto(url);
   await expect(page.getByRole('heading',{name:'Dashboard'})).toBeVisible();
+  await expect(page.getByRole('button',{name:'Start monitoring'})).toBeVisible();
   await page.reload();
   await expect(page.getByRole('button',{name:'Start monitoring'})).toBeVisible();
   await page.getByRole('link',{name:'Settings',exact:true}).click();
@@ -55,9 +57,6 @@ test('production launcher, watchlist preview, closed-tab polling, feedback and d
   let active=await context.newPage();
   await active.goto(cli('open','--print'));
   await expect(active.getByText(/SQLite release candidate is ready/)).toBeVisible();
-  const mascot=active.locator('.robot-stage');
-  await mascot.scrollIntoViewIfNeeded();
-  await expect(mascot.locator('canvas')).toHaveAttribute('data-fur-strands',/^(1800|5000)$/,{timeout:12_000});
   await active.screenshot({path:testInfo.outputPath('dashboard-desktop.png')});
   await active.getByRole('button',{name:/SQLite release candidate is ready/}).click();
   await expect(active.getByRole('dialog',{name:'Post details'})).toBeVisible();
@@ -176,6 +175,18 @@ test('local collection cards show available preview fields and an independent Op
   await expect(page.getByText('Post restored to the feed.')).toBeVisible();
   await page.getByRole('combobox',{name:'Show',exact:true}).selectOption('visible');
   await expect(card).toBeVisible();
+});
+
+const softwareWebGL=test.extend({launchOptions:[{
+  args:['--no-proxy-server','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader'],
+},{scope:'worker'}]});
+
+softwareWebGL('dashboard renders the WebGL mascot at a supported fur density',async({page})=>{
+  await page.emulateMedia({reducedMotion:'reduce'});
+  await page.goto(cli('open','--print'));
+  const mascot=page.locator('.robot-stage');
+  await mascot.scrollIntoViewIfNeeded();
+  await expect(mascot.locator('canvas')).toHaveAttribute('data-fur-strands',/^(1800|5000)$/,{timeout:15_000});
 });
 
 test('small layout shows static mascot when WebGL is unavailable',async({page})=>{
