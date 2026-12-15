@@ -273,7 +273,7 @@ try {
     console.log(JSON.stringify({label:'six-account-window-reopens',beforeReopen,afterReopen}));
     if(windows){
       await reopened.getByRole('link',{name:'Overview',exact:true}).click();
-      await expect(reopened.getByRole('heading',{name:'Collector health'})).toBeVisible();
+      await expect(reopened.getByRole('heading',{name:'Monitoring',exact:true})).toBeVisible();
       await reopened.locator('.collector .robot-stage').scrollIntoViewIfNeeded();
       await instance.evaluate(({BrowserWindow})=>BrowserWindow.getAllWindows()[0].minimize());
       await expect.poll(()=>reopened.evaluate(()=>document.documentElement.hasAttribute('data-monitor-hidden')&&!document.querySelector('.robot-stage canvas'))).toBe(true);

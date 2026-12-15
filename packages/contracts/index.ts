@@ -49,6 +49,20 @@ export const term = z.strictObject({
 }).refine(t=>t.kind==='related'?relatedText.safeParse(t.text).success:t.kind==='phrase'||
   (t.kind==='hashtag'?/^#?[\p{L}\p{M}\p{N}_]+$/u:/^@?[\p{L}\p{M}\p{N}_]+$/u).test(normalize(t.text)),
   {path:['text'],message:'Enter a valid term for this match type.'});
+const phrases=z.array(z.string().trim().min(1).max(64)).max(32);
+export const jobSchema=z.strictObject({
+  roles:phrases,skills:phrases,employment:z.enum(['Any','Internship','Job']),
+  mode:z.enum(['Any','Remote','On-site']),country:z.string().trim().max(64),
+  currency:z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/),minimum:counter.max(100_000_000),
+  beginner:z.boolean(),noDegree:z.boolean(),noEnrollment:z.boolean()
+});
+export type JobPreferences=z.infer<typeof jobSchema>;
+export const defaultJobs:JobPreferences={roles:[],skills:[],employment:'Any',mode:'Any',country:'',currency:'USD',minimum:0,beginner:false,noDegree:false,noEnrollment:false};
+export function jobRequirements(j:JobPreferences){
+  return [j.employment==='Any'?null:j.employment,j.roles.join(' / '),j.mode==='Any'?null:j.mode,j.country&&('Eligible in '+j.country),
+    j.minimum?j.currency+' '+j.minimum+'/month guaranteed':null,j.beginner?'No experience required':null,
+    j.noDegree?'No degree required':null,j.noEnrollment?'No enrolment required':null].filter(Boolean).join(' · ');
+}
 export const watchlist = z.strictObject({
   name: z.string().trim().min(1).max(80), enabled: z.boolean().default(true),
   mode: z.enum(['ANY', 'ALL']).default('ANY'),
@@ -65,7 +79,11 @@ export const watchlist = z.strictObject({
   dailyAlertCap:z.number().int().min(0).max(1000).optional(),
   authorCooldownSeconds:z.number().int().min(0).max(86_400).optional(),
   accountSlot:accountSlot.optional(),
+  jobs:jobSchema.optional(),
+  remoteInternship:z.boolean().optional(),
 }).superRefine((v, ctx) => {
+  if(v.jobs&&v.intent&&v.intent!=='Opportunities and hiring')ctx.addIssue({code:'custom',path:['intent'],message:'Use hiring intent with vacancy checks.'});
+  if(v.terms.some(t=>t.direction==='include'&&v.terms.some(x=>x.direction==='exclude'&&termKey(x)===termKey(t)&&x.kind===t.kind)))ctx.addIssue({code:'custom',path:['terms'],message:'A term cannot be both included and excluded.'});
   if (!v.terms.some(t => t.direction === 'include')) ctx.addIssue({ code:'custom', path:['terms'], message:'Add at least one included term.' });
   if (v.standard > v.immediate) ctx.addIssue({ code:'custom', path:['immediate'], message:'Immediate must be at least the standard threshold.' });
   if (v.intent==='Custom'&&!v.customIntentTerms?.length) ctx.addIssue({code:'custom',path:['customIntentTerms'],message:'Add at least one custom intent cue.'});
@@ -107,6 +125,8 @@ export const settingsSchema = z.strictObject({
   officialEmbeds:z.boolean().default(false),
   freshness:freshnessSchema.default(defaultFreshness),
   quality:qualitySchema.default(defaultQuality),
+  alerts:z.enum(['all','important','summary','off']).optional(),
+  followingSync:z.boolean().nullish(),engagementRefresh:z.boolean().nullish(),
   digest:z.boolean().default(false),
 });
 export type Settings = z.infer<typeof settingsSchema>;
@@ -148,8 +168,19 @@ export type Candidate = {
   authorPostCount?:number|null;
 };
 export type Classification = 'silent'|'standard'|'immediate'|'delayed';
+export type EligibilityCheck='confirmed'|'incompatible'|'unknown';
+export type InternshipEligibility={
+  state:'VERIFIED'|'NEEDS VERIFICATION'|'REJECTED';
+  kind:string; reasons:string[]; skills:string[]; pay:string; hours?:string; validUntil?:number;
+  checks:Record<'remote'|'country'|'education'|'stipend'|'experience'|'open'|'fit',EligibilityCheck>;
+  reviewed?:boolean;monthly?:number;minimum?:number;currency?:string;frequency?:string;variable?:string;
+  role?:string;employer?:string;employment?:string;location?:string;region?:string;mode?:string;
+  experience?:string;education?:string;required?:string;preferred?:string;deadline?:string;url?:string;
+  checkedAt?:number;source?:string;multiple?:boolean;
+};
 export type Score = {
-  score:number; modelVersion:1|2; availableWeight:number; matched:string[];
+  eligibility?:InternshipEligibility;
+  score:number; modelVersion:1|2|3; availableWeight:number; matched:string[];
   signals:{key:Signal;value:number;weight:number;detail?:string}[];
   unavailable:Signal[]; penalties:{reason:string;points:number}[];
   classification:Classification; previousScore?:number;
@@ -163,7 +194,7 @@ export type Post = Omit<Candidate,'observation'|'text'|'collector'|'media'> & {
   collector?:HistoryCollectorId;
   provenance?:HistoryCollectorId[];
   media?:z.infer<typeof postMediaSchema>[];
-  filteredReason?:string;
+  filteredReason?:string;otherSources?:{id:string;url:string}[];
 };
 export type Alert = {
   id:string; namespace:Source; postId:string|null; listName:string|null; decisionAt:number;
@@ -179,7 +210,7 @@ export type MonitorStatus = {
 export type CollectionCoverage = {
   lastAttempt:number|null; pages:number; posts:number; oldest:number|null; newest:number|null;
 };
-export type Overview = {today:number;priority:number;lists:number;unread:number;status:MonitorStatus};
+export type Overview = {today:number;verified:number;review:number;saved:number;priority:number;lists:number;unread:number;status:MonitorStatus};
 export const browserAccountSchema = z.discriminatedUnion('status',[
   z.strictObject({status:z.literal('Connected'),persistent:z.boolean(),handle:z.string().regex(/^[a-z0-9_]{1,15}$/i)}),
   z.strictObject({
@@ -208,6 +239,6 @@ export type SourceInfo = {
   accounts?:LocalAccount[];
 };
 export type RequestUsage = {
-  hour:{used:number;limit:number};day:{used:number;limit:number};heldUntil:number|null;
+  hour:{used:number;limit:number};day:{used:number;limit:number};heldUntil:number|null;operations?:Record<string,number>;
 };
 export type LocalAccount = {id:string;enabled:boolean;browser:BrowserAccount;collection:string;available:boolean};

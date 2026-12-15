@@ -2,11 +2,13 @@ import {isFresh,normalize,termKey,type Candidate,type IntentMatch,type Metrics,t
 import {containsTerm,termAlternatives} from '../../packages/contracts/related-terms';
 import {assessIntent,type QualityEvidence} from './quality';
 
+import {assessInternship,internshipRank,type ListingReview} from './internship';
+
 const references = {likes:500,reposts:100,replies:100,views:50000};
 const growthWeights = {likes:1,reposts:2,replies:1};
 const engagementSignal=(key:Signal)=>key==='popularity'||key==='velocity';
 const hour = 3_600_000;
-type Factors = {muted?:boolean;favorite?:boolean;feedback?:number;following?:number;likedAuthor?:number;repeated?:boolean;authorMedianLikes?:number;previous?:{collectedAt:number;metrics:Metrics};quality?:(intent:IntentMatch)=>QualityEvidence|undefined};
+type Factors = {review?:ListingReview;now?:number;muted?:boolean;favorite?:boolean;feedback?:number;following?:number;likedAuthor?:number;repeated?:boolean;authorMedianLikes?:number;previous?:{collectedAt:number;metrics:Metrics};quality?:(intent:IntentMatch)=>QualityEvidence|undefined};
 
 export function freshnessFilter(post:Candidate,rule:Rule,settings:Settings,now:number){
   return isFresh(post.createdAt,rule.freshness??settings.freshness,now)?undefined:
@@ -32,6 +34,12 @@ export function scorePost(post:Candidate, rule:Rule, settings:Settings, factors:
   if (rule.language && post.language?.toLowerCase() !== rule.language) return reject('Language filter');
   if(rule.terms.some(t=>t.direction==='exclude'&&find(t)))return reject('Excluded term');
   if(!keywords.matched)return reject('Required terms did not match');
+  const eligibility=rule.jobs||rule.remoteInternship?assessInternship(post,intent,factors.now??post.observedAt,rule.jobs?factors.review:undefined,rule.jobs):undefined;
+  if(eligibility){
+    if(!rule.jobs){eligibility.state='REJECTED';eligibility.reasons.unshift('Set your vacancy requirements to resume reviews');}
+    if(eligibility.state==='REJECTED')Object.assign(intent,{status:'mismatch',reason:eligibility.reasons[0]});
+    else if(intent.status!=='match')Object.assign(intent,{status:'match',reason:'Vacancy details found',details:1});
+  }
   const matched=hits.map(hit=>hit.term);
   const counters = Object.keys(growthWeights) as (keyof typeof growthWeights)[];
   const available=counters.flatMap(key=>{
@@ -108,10 +116,12 @@ export function scorePost(post:Candidate, rule:Rule, settings:Settings, factors:
   const bonus=purposeful?Math.min(sparse?2:6,signals.reduce((sum,signal)=>sum+(engagementSignal(signal.key)?signal.value*signal.weight:0),0)):0;
   const weighted=[...rankedSignals,...qualitySignals,...(purposeful?[{value:sparse ? .62 : Math.min(1,.92+intent.details*.035),weight:22}]:[])];
   const availableWeight = weighted.reduce((a,s) => a+s.weight,0);
-  const score = Math.round(Math.max(0,Math.min(sparse?79:100,100*weighted.reduce((a,s) => a+s.value*s.weight,0)/availableWeight + bonus - penalties.reduce((a,p) => a+p.points,0))));
-  return {reason:null,unresolved:false,keywords,intent,requiredFilter:quality?.requiredFilter,result:{score,modelVersion:quality||intent.intent!=='Any relevant discussion'?2:1,availableWeight,matched:matched.map(t=>t.text),signals,unavailable,penalties,
+  const relevanceScore = Math.round(Math.max(0,Math.min(sparse?79:100,100*weighted.reduce((a,s) => a+s.value*s.weight,0)/availableWeight + bonus - penalties.reduce((a,p) => a+p.points,0))));
+  const score=eligibility?internshipRank(relevanceScore,eligibility):relevanceScore;
+  const requiredFilter=eligibility?.state==='REJECTED'?eligibility.reasons[0]:quality?.requiredFilter;
+  return {reason:null,unresolved:false,keywords,intent,requiredFilter,result:{score,eligibility,modelVersion:eligibility?3:quality||intent.intent!=='Any relevant discussion'?2:1,availableWeight,matched:matched.map(t=>t.text),signals,unavailable,penalties,
     ...(quality?{quality:quality.quality}:{}),
-    classification:intent.status!=='match'||quality?.requiredFilter?'silent':score>=rule.immediate?'immediate':score>=rule.standard?'standard':'silent'}};
+    classification:intent.status!=='match'||requiredFilter||eligibility&&eligibility.state!=='VERIFIED'?'silent':score>=rule.immediate?'immediate':score>=rule.standard?'standard':'silent'}};
 }
 
 let lastZone:string|undefined;

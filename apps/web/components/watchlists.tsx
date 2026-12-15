@@ -2,7 +2,7 @@
 
 import {Copy,Pause,Play,Plus,Target,Trash2,X} from 'lucide-react';
 import {useState,type FormEvent} from 'react';
-import {defaultIntent,searchIntents,unknownMetrics,type LocalAccount,type Metrics,type Rule,type Settings,type Watchlist,type WatchlistPreview} from '../../../packages/contracts/index';
+import {defaultJobs,qualityProfiles,jobRequirements,type JobPreferences,defaultIntent,searchIntents,unknownMetrics,type LocalAccount,type Metrics,type Rule,type Settings,type Watchlist,type WatchlistPreview} from '../../../packages/contracts/index';
 import {suggestedRelatedTerms} from '../../../packages/contracts/related-terms';
 import {request} from './client';
 import {Modal,type Run} from './workspace';
@@ -12,8 +12,8 @@ const sampleCounters=['likes','views','replies','reposts'] as const;
 const fresh=():Rule=>({name:'',mode:'ANY',enabled:true,terms:[{kind:'word',direction:'include',text:'',important:false}],allowedAuthors:[],favoriteAuthors:[],language:null,minEngagement:0,standard:70,immediate:85,cooldownSeconds:300});
 const example=():Rule=>({...fresh(),name:'SQLite releases',mode:'ALL',language:'en',terms:[{kind:'word',direction:'include',text:'SQLite',important:true},{kind:'phrase',direction:'include',text:'release candidate',important:false},{kind:'word',direction:'exclude',text:'hiring',important:false}]});
 function draftFrom(list:Watchlist):Rule {
-  const {name,mode,enabled,terms,allowedAuthors,favoriteAuthors,language,minEngagement,standard,immediate,cooldownSeconds,freshness,quality,intent,customIntentTerms,dailyAlertCap,authorCooldownSeconds,accountSlot}=list;
-  return {name,mode,enabled,terms,allowedAuthors,favoriteAuthors,language,minEngagement,standard,immediate,cooldownSeconds,freshness,quality,intent,customIntentTerms,dailyAlertCap,authorCooldownSeconds,accountSlot};
+  const {name,mode,enabled,terms,allowedAuthors,favoriteAuthors,language,minEngagement,standard,immediate,cooldownSeconds,freshness,quality,intent,customIntentTerms,dailyAlertCap,authorCooldownSeconds,accountSlot,remoteInternship,jobs}=list;
+  return {name,mode,enabled,terms,allowedAuthors,favoriteAuthors,language,minEngagement,standard,immediate,cooldownSeconds,freshness,quality,intent,customIntentTerms,dailyAlertCap,authorCooldownSeconds,accountSlot,remoteInternship,jobs};
 }
 const accountLabel=(account:LocalAccount,index:number)=>account.browser.status==='Connected'?'@'+account.browser.handle:`X account ${index+1}`;
 function watchlistAccount(accounts:LocalAccount[],list:Watchlist){
@@ -21,17 +21,22 @@ function watchlistAccount(accounts:LocalAccount[],list:Watchlist){
   return index<0?'Choose an X account in Edit watchlist':accountLabel(accounts[index],index);
 }
 export function Watchlists({lists,accounts,settings,run,busy}:{lists:Watchlist[];accounts:LocalAccount[];settings:Settings;run:Run;busy:boolean}) {
-  const [editor,setEditor]=useState<{draft:Rule;list?:Watchlist}|null>(null),[remove,setRemove]=useState<Watchlist|null>(null);
+  const [guide,setGuide]=useState(false);
+  const [editor,setEditor]=useState<{draft:Rule;guided?:boolean;list?:Watchlist}|null>(null),[remove,setRemove]=useState<Watchlist|null>(null);
   return <>
     <div className="actions section-actions">
-      <button className="button primary" onClick={()=>setEditor({draft:fresh()})}><Plus size={17}/> New watchlist</button>
+      <button className="button primary" onClick={()=>setGuide(true)}><Plus size={17}/> Guided setup</button>
+      <button className="button" onClick={()=>setEditor({draft:fresh()})}>New watchlist</button>
       <button className="button" onClick={()=>setEditor({draft:example()})}>Use SQLite example</button>
     </div>
+    {guide&&<Guide settings={settings} close={()=>setGuide(false)} next={draft=>{setGuide(false);setEditor({draft,guided:true});}}/>}
     {!lists.length?<section className="panel empty"><Target size={30}/><h2>Watch your first topic</h2><p>Start with the SQLite example to try monitoring with simulated posts.</p></section>:
       <div className="list-grid">{lists.map(list=><section className="panel watch-card" key={list.id}>
-        <div className="panel-heading"><div><h2>{list.name}</h2><p>{list.matches} matching posts · {list.mode==='ANY'?'Any included term':'All included terms'}</p></div><span className="chip">{list.enabled?'Enabled':'Paused'}</span></div>
-        <div className="actions">{list.terms.map(t=><span key={t.direction+t.kind+t.text} className="chip">{t.direction==='exclude'?'Exclude ':''}{t.text}</span>)}</div>
-        <p className="subtle">Standard ≥ {list.standard} · Immediate ≥ {list.immediate}</p>
+        <div className="panel-heading"><div><h2>{list.name}</h2><p>{list.matches} keyword matches · {list.mode==='ANY'?'Any included term':'All included terms'}</p></div><span className="chip">{list.enabled?'Enabled':'Paused'}</span></div>
+        {list.jobs&&<p>{jobRequirements(list.jobs)}</p>}
+        <details className="explain"><summary>{list.terms.length} search terms</summary><div className="actions">{list.terms.map(t=><span key={t.direction+t.kind+t.text} className="chip">{t.direction==='exclude'?'Exclude ':''}{t.text}</span>)}</div>
+        </details>
+        {!list.matches&&list.enabled&&<p className="subtle">No matches yet. Try fewer required terms or check your date limit.</p>}
         {accounts.length>0&&<p className="subtle">{watchlistAccount(accounts,list)}</p>}
         <div className="actions">
           <button className="button" onClick={()=>setEditor({draft:draftFrom(list),list})}>Edit</button>
@@ -40,22 +45,58 @@ export function Watchlists({lists,accounts,settings,run,busy}:{lists:Watchlist[]
           <button className="icon-button" aria-label={'Delete '+list.name} onClick={()=>setRemove(list)}><Trash2 size={17}/></button>
         </div>
       </section>)}</div>}
-    {editor&&<Editor initial={editor.draft} existing={editor.list} accounts={accounts} settings={settings} close={()=>setEditor(null)} done={()=>setEditor(null)} run={run} busy={busy}/>}
+    {editor&&<Editor guided={editor.guided} initial={editor.draft} existing={editor.list} accounts={accounts} settings={settings} close={()=>setEditor(null)} done={()=>setEditor(null)} run={run} busy={busy}/>}
     {remove&&<Modal title="Delete watchlist" close={()=>setRemove(null)}><p>Delete “{remove.name}” and its rules? Other watchlists and alert history are retained.</p>
       <div className="actions"><button className="button" onClick={()=>setRemove(null)}>Cancel</button><button className="button danger" disabled={busy} onClick={async()=>{if(await run(()=>request('/watchlists/'+remove.id,'DELETE',undefined,remove.revision),'Watchlist deleted.'))setRemove(null);}}>Delete watchlist</button></div>
     </Modal>}
   </>;
 }
 
-function Editor({initial,existing,accounts,settings,close,done,run,busy}:{initial:Rule;existing?:Watchlist;accounts:LocalAccount[];settings:Settings;close:()=>void;done:()=>void;run:Run;busy:boolean}) {
-  const [draft,setDraft]=useState(initial),[sample,setSample]=useState('SQLite release candidate is ready.'),[sampleAuthor,setSampleAuthor]=useState('releasewatch');
+const split=(value:string)=>[...new Set(value.split(',').map(v=>v.trim()).filter(Boolean))];
+function Guide({settings,next,close}:{settings:Settings;next:(rule:Rule)=>void;close:()=>void}){
+  const [topic,setTopic]=useState(settings.quality.profile),[input,setInput]=useState('');
+  const jobs=topic==='Jobs and internships',terms=split(input);
+  const valid=terms.length>0&&terms.length<=32&&terms.every(t=>t.length<=64);
+  return <Modal title="What would you like to find?" close={close}>
+    <form className="form-stack" onSubmit={e=>{
+      e.preventDefault();
+      if(!valid)return;
+      next({...fresh(),name:terms.slice(0,3).join(' · ').slice(0,80),quality:{...settings.quality,profile:topic},
+        freshness:settings.freshness,intent:defaultIntent(topic),jobs:jobs?{...defaultJobs,roles:terms}:undefined,
+        terms:terms.map(text=>({text,direction:'include',kind:suggestedRelatedTerms(text).length?'related':'phrase',important:false}))});
+    }}>
+      <label>Topic<select value={topic} onChange={e=>setTopic(e.target.value as typeof topic)}>{qualityProfiles.map(p=><option key={p}>{p}</option>)}</select></label>
+      <label>{jobs?'Desired roles':'Topics to include'}<input required value={input} placeholder={jobs?'Backend, frontend, software engineer':'SQLite, PostgreSQL'} onChange={e=>setInput(e.target.value)}/></label>
+      <p className="subtle">Separate alternatives with commas. {jobs?'Use broad role names. Work mode and salary can be checked later.':'A post can match any one of these terms.'}</p>
+      {!!input&&!valid&&<p className="warning">Enter up to 32 terms of 64 characters each.</p>}
+      <button disabled={!valid} className="button primary">Review watchlist</button>
+    </form>
+  </Modal>;
+}
+function Requirements({value:j,change}:{value:JobPreferences;change:(next:JobPreferences)=>void}){
+  return <fieldset className="form-stack"><legend>Vacancy requirements</legend>
+    <p className="subtle">Unclear details go to Needs verification. Alerts require your official listing check.</p>
+    <div className="form-grid">
+      <label>Employment<select value={j.employment} onChange={e=>change({...j,employment:e.target.value as JobPreferences['employment']})}>{['Any','Internship','Job'].map(mode=><option key={mode}>{mode}</option>)}</select></label>
+      <label>Work mode<select value={j.mode} onChange={e=>change({...j,mode:e.target.value as JobPreferences['mode']})}>{['Any','Remote','On-site'].map(mode=><option key={mode}>{mode}</option>)}</select></label>
+      <label>Roles for ranking<input defaultValue={j.roles.join(', ')} placeholder="Comma-separated" onChange={e=>change({...j,roles:split(e.target.value)})}/></label>
+      <label>Preferred skills<input defaultValue={j.skills.join(', ')} placeholder="Comma-separated" onChange={e=>change({...j,skills:split(e.target.value)})}/></label>
+      <label>Country of residence<input maxLength={64} placeholder="No restriction" value={j.country} onChange={e=>change({...j,country:e.target.value})}/></label>
+      <label>Currency<input required maxLength={3} pattern="[A-Za-z]{3}" value={j.currency} onChange={e=>change({...j,currency:e.target.value.toUpperCase()})}/></label>
+      <label>Minimum monthly base<input type="number" min={0} required value={j.minimum} onChange={e=>change({...j,minimum:+e.target.value})}/></label>
+    </div>
+    {(['beginner','noDegree','noEnrollment'] as const).map((key,i)=><label key={key} className="check"><input type="checkbox" checked={j[key]} onChange={e=>change({...j,[key]:e.target.checked})}/>{['No prior professional experience required','No mandatory degree','No mandatory college enrolment'][i]}</label>)}
+  </fieldset>;
+}
+function Editor({guided,initial,existing,accounts,settings,close,done,run,busy}:{guided?:boolean;initial:Rule;existing?:Watchlist;accounts:LocalAccount[];settings:Settings;close:()=>void;done:()=>void;run:Run;busy:boolean}) {
+  const [draft,setDraft]=useState(initial),[sample,setSample]=useState(initial.name==='SQLite releases'?'SQLite release candidate is ready.':''),[sampleAuthor,setSampleAuthor]=useState('releasewatch');
   const [evaluated,setEvaluated]=useState<{key:string;result:WatchlistPreview}|null>(null),[error,setError]=useState('');
   const [previewing,setPreviewing]=useState(false),[age,setAge]=useState(''),[sampleLanguage,setSampleLanguage]=useState('en');
   const [metrics,setMetrics]=useState<Metrics>(unknownMetrics);
   const [allowed,setAllowed]=useState(initial.allowedAuthors.join(', ')),[favorites,setFavorites]=useState(initial.favoriteAuthors.join(', '));
   const [aliases,setAliases]=useState(initial.terms.map(term=>term.relatedTerms?.join(', ')??''));
   const [cues,setCues]=useState(initial.customIntentTerms?.join(', ')??'');
-  const clean=(value:string)=>value.split(',').map(v=>v.trim()).filter(Boolean);
+  const clean=split;
   const payload={...draft,allowedAuthors:clean(allowed),favoriteAuthors:clean(favorites),
     customIntentTerms:draft.intent==='Custom'?clean(cues):undefined,
     terms:draft.terms.map((term,index)=>({...term,relatedTerms:term.kind==='related'&&clean(aliases[index]).length?clean(aliases[index]):undefined})),
@@ -71,7 +112,7 @@ function Editor({initial,existing,accounts,settings,close,done,run,busy}:{initia
     event.preventDefault();setError('');
     const okay=await run(async()=>{
       try {await request(existing?'/watchlists/'+existing.id:'/watchlists',existing?'PATCH':'POST',existing?{...payload,
-        freshness:payload.freshness??null,quality:payload.quality??null,dailyAlertCap:payload.dailyAlertCap??null,
+        jobs:payload.jobs??null,remoteInternship:payload.remoteInternship??null,freshness:payload.freshness??null,quality:payload.quality??null,dailyAlertCap:payload.dailyAlertCap??null,
         intent:payload.intent??null,customIntentTerms:payload.customIntentTerms??null,
         authorCooldownSeconds:payload.authorCooldownSeconds??null,accountSlot:payload.accountSlot??null}:payload,existing?.revision);}
       catch(e){setError((e as Error).message);throw e;}
@@ -95,6 +136,14 @@ function Editor({initial,existing,accounts,settings,close,done,run,busy}:{initia
           {accounts.map((account,index)=><option key={account.id} value={account.id}>{accountLabel(account,index)}{account.enabled?'':' (disabled)'}</option>)}
         </select></label>}
       </div>
+      <label className="check"><input type="checkbox" checked={!!draft.jobs} onChange={e=>setDraft({...draft,remoteInternship:undefined,
+        intent:e.target.checked?'Opportunities and hiring':undefined,jobs:e.target.checked?defaultJobs:undefined,
+        quality:e.target.checked?{...(draft.quality??settings.quality),profile:'Jobs and internships'}:draft.quality})}/> Check vacancy requirements before alerts</label>
+      {draft.jobs&&<Requirements value={draft.jobs} change={j=>set('jobs',j)}/>}
+      {draft.remoteInternship&&<p className="warning">Choose vacancy requirements to resume reviews on this older watchlist.</p>}
+      {guided&&<p className="subtle">Search includes {draft.terms.filter(t=>t.direction==='include').map(t=>t.text).join(' · ')}</p>}
+      {(guided||draft.jobs)&&<FreshnessFields value={draft.freshness??settings.freshness} change={v=>set('freshness',v)}/>}
+      <details className="explain" open={!guided&&!existing}><summary>Advanced · search terms and alert rules</summary>
       <fieldset><legend>Keyword rules</legend>
         {draft.terms.map((term,index)=><div className="term-row" key={index}>
           <label>Action<select value={term.direction} onChange={e=>changeTerm(index,{direction:e.target.value as typeof term.direction})}><option value="include">Include</option><option value="exclude">Exclude</option></select></label>
@@ -114,7 +163,7 @@ function Editor({initial,existing,accounts,settings,close,done,run,busy}:{initia
           set('terms',[...draft.terms,fresh().terms[0]]);setAliases([...aliases,'']);
         }}><Plus size={16}/> Add term</button>
       </fieldset>
-      <label>Search intent<select value={draft.intent??''} onChange={e=>set('intent',(e.target.value||undefined) as Rule['intent'])}>
+      <label>Search intent<select disabled={!!draft.jobs} value={draft.intent??''} onChange={e=>set('intent',(e.target.value||undefined) as Rule['intent'])}>
         <option value="">Topic default · {defaultIntent((draft.quality??settings.quality).profile)}</option>
         {searchIntents.map(intent=><option key={intent}>{intent}</option>)}
       </select></label>
@@ -132,7 +181,7 @@ function Editor({initial,existing,accounts,settings,close,done,run,busy}:{initia
         <label className="check"><input type="checkbox" checked={draft.enabled} onChange={e=>set('enabled',e.target.checked)}/> Watchlist enabled</label></div>
       <details className="explain" open={!!draft.freshness||!!draft.quality||undefined}><summary>Freshness, quality, and alert limits</summary>
         <label className="check"><input type="checkbox" checked={!!draft.freshness} onChange={e=>set('freshness',e.target.checked?settings.freshness:undefined)}/> Override the global post age</label>
-        {draft.freshness&&<FreshnessFields value={draft.freshness} change={value=>set('freshness',value)}/>}
+        {draft.freshness&&!guided&&!draft.jobs&&<FreshnessFields value={draft.freshness} change={value=>set('freshness',value)}/>}
         <label className="check"><input type="checkbox" checked={!!draft.quality} onChange={e=>set('quality',e.target.checked?settings.quality:undefined)}/> Override global quality settings</label>
         {draft.quality&&<QualityFields value={draft.quality} change={value=>set('quality',value)}/>}
         <div className="form-grid">
@@ -141,6 +190,7 @@ function Editor({initial,existing,accounts,settings,close,done,run,busy}:{initia
           <label>Author cooldown (seconds)<input type="number" min={0} max={86400} placeholder="No author cooldown" value={draft.authorCooldownSeconds??''}
             onChange={e=>set('authorCooldownSeconds',e.target.value===''?undefined:Number(e.target.value))}/></label>
         </div>
+      </details>
       </details>
       <fieldset><legend>Preview a sample</legend><label>Sample text<textarea value={sample} onChange={e=>setSample(e.target.value)} maxLength={5000}/></label>
         <label>Sample author<input value={sampleAuthor} onChange={e=>setSampleAuthor(e.target.value)} maxLength={30}/></label>
@@ -162,6 +212,7 @@ function Editor({initial,existing,accounts,settings,close,done,run,busy}:{initia
               term.related?`${term.matched} (related to ${term.original})`:`${term.original} (original)`).join(', '):'None'}</dd></div>
             <div><dt>Intent match</dt><dd>{result.intent.status==='match'?'Matched':result.intent.status==='unclear'?'Unclear':'No match'} · {result.intent.reason}</dd></div>
             <div><dt>Content quality</dt><dd>{result.contentQuality===null?'Quality filter off':`${result.contentQuality} / 100`}</dd></div>
+            {result.result?.eligibility&&<div><dt>Eligibility</dt><dd>{result.result.eligibility.state} · {result.result.eligibility.kind} · {result.result.eligibility.pay} · {result.result.eligibility.reasons.join(' · ')}</dd></div>}
             <div><dt>Final ranking</dt><dd>{result.result?`${result.result.score} / 100`:'No ranking'}</dd></div>
             <div><dt>Filtering reasons</dt><dd>{result.filters.join(' · ')||'None'}</dd></div>
             <div><dt>Engagement used</dt><dd>{sampleCounters.map(key=>`${key[0].toUpperCase()+key.slice(1)} ${result.metrics[key]?.toLocaleString()??'Unknown'}`).join(' · ')}</dd></div>

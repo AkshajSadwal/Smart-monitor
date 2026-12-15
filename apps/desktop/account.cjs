@@ -226,4 +226,3 @@ function browserAccount(identityPath,onStatus,slot='default'){
 }
 
 module.exports={browserAccount,accountPartition,xNavigation,allowedResource};
-

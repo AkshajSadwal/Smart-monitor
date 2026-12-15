@@ -26,7 +26,7 @@ const clamp=(value:number)=>Math.min(100,Math.max(0,Math.round(value)));
 const scamReason='Potential recruitment scam';
 const engagementReason='Unusual engagement pattern';
 
-function recruitmentRisk(text:string):{high:boolean;warning:QualityWarning}|undefined{
+export function recruitmentRisk(text:string):{high:boolean;warning:QualityWarning}|undefined{
   const claims=normalize(text).replace(noCharge,' ').replace(denial,' ');
   if(!recruitment.test(claims))return;
   const payment=jobPayment.test(claims),charged=fee.test(claims),promised=guarantee.test(claims);
@@ -62,8 +62,11 @@ export function normalizeLink(input:string){
 }
 
 const months=['january','february','march','april','may','june','july','august','september','october','november','december'];
-function deadlineDate(text:string){
-  const cue=/\b(?:deadline|closing(?: date)?|apply by|applications? close)\b[\s:–-]*(?:(?:is|now|on|extended to)\s+)*/g;
+export function currentOpening(text:string){
+  return text.split(/\b(?:applications?|hiring|position|vacancy|role|but|since|and) (?:are |has |have |now |been |is |just |recently )*(?:re-?opened|open again)\b/i).at(-1)!;
+}
+export function deadlineDate(text:string){
+  const cue=/\b(?:deadline|closing(?: date)?|apply by|applications? closes?)\b[\s:–-]*(?:(?:is|now|on|extended to)\s+)*/g;
   const values=[...text.matchAll(cue)].reverse();
   for(const match of values){
     const value=text.slice(match.index+match[0].length,match.index+match[0].length+60)
@@ -88,7 +91,7 @@ function opportunityDetails(text:string){
   const role=/\b((?:[a-z][\w+-]* ){1,4})(?:intern(?:s|ships?)?|engineers?|developers?|analysts?|designers?|researchers?|managers?)\b/.exec(lead);
   const words=role?.[1].trim().split(' ')??[];
   const title=words.slice(words.findLastIndex(word=>genericRoleWords.has(word)||stopWords.has(word))+1).map(word=>hash(word).slice(0,16));
-  return {title,deadline:deadlineDate(normalized)};
+  return {title,deadline:deadlineDate(currentOpening(normalized))};
 }
 
 function changesOpportunity(current:ReturnType<typeof opportunityDetails>,previous:ReturnType<typeof opportunityDetails>|undefined){
@@ -101,8 +104,25 @@ function changesOpportunity(current:ReturnType<typeof opportunityDetails>,previo
     deadline.year!==undefined&&otherDeadline.year!==undefined&&deadline.year!==otherDeadline.year);
 }
 
+// Strong vacancy evidence can survive different wording, authors and shortened links.
+function vacancy(text:string){
+  const clean=normalize(text).replace(/\bbengaluru\b/g,'bangalore');
+  if(!/\bintern(?:s|ships?)?\b/.test(clean)&&!(/\b(?:hiring|vacancy|opening)\b/.test(clean)&&/\b(?:engineer|developer|designer|analyst)\b/.test(clean)))return;
+  const name=/(?:^|\n|[^\w ]\s*)([A-Z][\w.-]*(?: [A-Z][\w.-]*){0,3}) is (?:now )?[Hh]iring\b/.exec(text)?.[1]
+    ??/(?:\b[Cc]ompany(?: name)?:\s*|\bat )([A-Z][\w.-]*(?: [A-Z][\w.-]*){0,3})/.exec(text)?.[1];
+  const role=/\b(front[ -]?end|back[ -]?end|full[ -]?stack|android|ios|devops|data engineering|data science|machine learning|security|mobile)\b(?=.{0,40}\b(?:intern|developer|engineer))/.exec(clean)?.[1]
+    ??/\bintern\s*[(–-]\s*(backend|frontend|full stack|android|ios)/.exec(clean)?.[1];
+  const id=/\b(?:job|req(?:uisition)?|opening) (?:id|number|code)\s*[:#-]?\s*([a-z0-9-]+)/.exec(clean)?.[1];
+  const city=/\b(bangalore|pune|hyderabad|delhi|mumbai|gurugram|noida|chennai|new york|san francisco|london|singapore)\b/.exec(clean)?.[1]
+    ??/\blocation\s*:\s*([a-z]+)/.exec(clean)?.[1];
+  const batch=/\b((?:summer |winter |fall |spring )?20\d\d) (?:batch|cohort)\b|\b((?:summer|winter|spring|fall) 20\d\d)\b|\bbatch:\s*(20\d\d)/.exec(clean)?.slice(1).find(Boolean);
+  const discipline=role?.replace(/[ -]/g,'')??(/\b(?:sde|swe|software (?:development )?engineer(?:ing)?|software developer)\b/.test(clean)?'software':undefined);
+  return {intern:/\bintern(?:s|ships?)?\b/.test(clean),company:name?hash(normalize(name).replace(/[.,]+$/,'')):undefined,role:discipline,id:id?hash(id):undefined,
+    city:city?hash(city):undefined,batch,reopened:/\bre-?opened\b/.test(clean)};
+}
+
 export function fingerprint(text:string){
-  const urls=[...new Set([...text.matchAll(linkPattern)].flatMap(match=>normalizeLink(match[0])??[]))].slice(0,8).map(hash);
+  const urls=[...new Set([...text.matchAll(linkPattern)].flatMap(match=>normalizeLink(match[0])??[]).filter(link=>!/^([^/]+)\/(?:careers|jobs|openings|apply)$/i.test(link)))].slice(0,8).map(hash);
   const cleaned=text.replace(linkPattern,' ').replace(/[#@]/g,'');
   const tokens=words(cleaned).slice(0,250);
   const unique=[...new Set(tokens.filter(token=>token.length>1&&!stopWords.has(token)))];
@@ -110,7 +130,7 @@ export function fingerprint(text:string){
   const organization=text.match(/\bat\s+([A-Z][\w.-]{1,40})(?=\s|[,.!]|$)/)?.[1]?.toLowerCase();
   const tokenHash=(token:string)=>hash(token).slice(0,16);
   return {signature:hash(tokens.join(' ')),tokens:unique.map(tokenHash),urls,information:unique.length,organization:organization?tokenHash(organization):undefined,
-    dateTerms:unique.filter(token=>/^\d{1,4}$/.test(token)).map(tokenHash),opportunity:opportunityDetails(cleaned),
+    dateTerms:unique.filter(token=>/^\d{1,4}$/.test(token)).map(tokenHash),opportunity:opportunityDetails(cleaned),vacancy:vacancy(cleaned),version:3,
     stuffed:hashtags>=7||(tokens.length>=12&&new Set(tokens).size/tokens.length<.45)};
 }
 
@@ -123,9 +143,9 @@ export function similarity(a:string[],b:string[]){
 }
 
 export function cacheQuality(store:Store,post:Candidate,now:number){
-  const old=store.get<{content_hash:string;group_key:string|null}>('SELECT content_hash,group_key FROM post_quality WHERE namespace=? AND post_id=?',post.namespace,post.id);
+  const old=store.get<{content_hash:string;version:number|null}>(`SELECT content_hash,json_extract(features,'$.version') version FROM post_quality WHERE namespace=? AND post_id=?`,post.namespace,post.id);
   const content=hash(post.text);
-  if(old?.content_hash===content)return;
+  if(old?.content_hash===content&&old.version===3)return;
   const features=fingerprint(post.text);
   const history=(filter:string,limit:number,...params:unknown[])=>store.all<Similar>(`SELECT q.post_id id,q.author_id,q.signature,q.features,q.group_key,p.created_at,p.first_seen_at,p.text
     FROM post_quality q JOIN posts p ON p.namespace=q.namespace AND p.id=q.post_id
@@ -133,30 +153,44 @@ export function cacheQuality(store:Store,post:Candidate,now:number){
     post.namespace,now-30*day,post.id,...params,limit);
   const links=features.urls.flatMap(link=>store.all<{post_id:string}>(`SELECT post_id FROM quality_links
     WHERE namespace=? AND link_hash=? AND seen_at>=? ORDER BY seen_at DESC LIMIT 6`,post.namespace,link,now-30*day).map(row=>row.post_id));
+  const v=features.vacancy;
   const matches=[...new Map([
+    ...(v?.company?history("json_extract(q.features,'$.vacancy.company')=?",24,v.company):[]),
     ...history('1=1',48),...history('q.signature=?',16,features.signature),...history('q.author_id=?',24,post.authorId),
     ...(links.length?history(`q.post_id IN (${links.map(()=>'?').join(',')})`,32,...links):[]),
   ].map(row=>[row.id,row])).values()];
-  let leaveOldGroup=false;
+  const conflicting=new Set<string>();
   const neighbors=matches.flatMap(row=>{
     const other=json<Fingerprint>(row.features);
+    // During a cache upgrade only compare against already rebuilt records.
+    if(old&&old.version!==3&&other.version!==3)return [];
     const overlap=similarity(features.tokens,other.tokens);
     const link=features.urls.some(url=>other.urls.includes(url));
     const exact=row.signature===features.signature&&features.information>=3;
-    if(features.organization&&other.organization&&features.organization!==other.organization)return [];
-    if(!exact&&overlap<.45&&!(link&&overlap>=.3))return [];
+    const peer=other.vacancy;
+    if(v&&peer){
+      const differs=(['company','role','city','batch','id','reopened','intern'] as const).some(k=>v[k]!=null&&peer[k]!=null&&v[k]!==peer[k]);
+      if(differs||!link&&features.urls.length&&other.urls.length&&(!v.id||v.id!==peer.id)){
+        conflicting.add(row.group_key??row.id);
+        return [];
+      }
+    }
+    const sameVacancy=!!(v&&peer&&(link&&features.urls.length===1&&other.urls.length===1||v.company&&v.company===peer.company&&
+      (v.id&&v.id===peer.id||v.role&&v.role===peer.role&&v.city&&v.city===peer.city)));
+    if(!sameVacancy&&features.organization&&other.organization&&features.organization!==other.organization)return [];
+    if(!sameVacancy&&!exact&&overlap<.45&&!(link&&overlap>=.3))return [];
     const previous=other.opportunity??(row.text?opportunityDetails(row.text):undefined);
-    if(changesOpportunity(features.opportunity,previous)){
-      if(old?.group_key&&old.group_key!==post.id&&row.group_key===old.group_key)leaveOldGroup=true;
+    if(changesOpportunity(sameVacancy&&v?.role&&v.role===peer?.role?{...features.opportunity,title:[]}:features.opportunity,previous)){
+      if(v&&peer)conflicting.add(row.group_key??row.id);
       return [];
     }
     if((!features.opportunity.deadline||!previous?.deadline)&&!exact&&/\b(?:deadline|closing|apply by|applications close)\b/i.test(post.text)&&
       features.dateTerms.some(token=>!other.dateTerms?.includes(token)))return [];
-    return [{id:row.id,sameAuthor:!!post.authorId&&row.author_id===post.authorId,overlap,link,exact,
+    return [{id:row.id,sameAuthor:!!post.authorId&&row.author_id===post.authorId,overlap,link,exact,sameVacancy,
       group:row.group_key??row.id,information:other.information,age:Math.max(0,(post.createdAt??now)-(row.created_at??row.first_seen_at))}];
-  }).sort((a,b)=>Number(b.exact)-Number(a.exact)||b.overlap-a.overlap||a.id.localeCompare(b.id));
-  const group=neighbors.find(row=>(!leaveOldGroup||row.group!==old?.group_key)&&(row.exact||row.overlap>=.75||row.link&&row.overlap>=.45));
-  const groupKey=(leaveOldGroup?undefined:old?.group_key)??group?.group??post.id;
+  }).filter(row=>!conflicting.has(row.group)).sort((a,b)=>Number(b.exact)-Number(a.exact)||b.overlap-a.overlap||a.id.localeCompare(b.id));
+  const group=neighbors.find(row=>row.sameVacancy||row.exact||row.overlap>=.75||row.link&&row.overlap>=.45);
+  const groupKey=group?.group??post.id;
   store.run(`INSERT INTO post_quality VALUES(?,?,?,?,?,?,?,?,?)
     ON CONFLICT(namespace,post_id) DO UPDATE SET content_hash=excluded.content_hash,signature=excluded.signature,features=excluded.features,neighbors=excluded.neighbors,group_key=excluded.group_key,seen_at=excluded.seen_at,author_id=excluded.author_id`,
     post.namespace,post.id,post.authorId,content,features.signature,JSON.stringify(features),JSON.stringify(neighbors.slice(0,24)),groupKey,now);
@@ -245,7 +279,7 @@ export function assessIntent(text:string,rule:Rule,policy:QualityPolicy):IntentM
   if(gatedEngagement.test(text))return report('mismatch','Engagement bait');
   if(intent==='Opportunities and hiring'){
     if(recruitmentRisk(text)?.high)return report('mismatch',scamReason);
-    if(closed.test(normalized))return report('mismatch',closedApplications);
+    if(closed.test(currentOpening(normalized)))return report('mismatch',closedApplications);
     const direct=shortHiring.test(normalized)||opening.test(normalized),apply=application.test(normalized);
     if(seekingOpening.test(normalized)||hiringInquiry.test(normalized)&&!apply||jobSeeker.test(normalized)&&!direct)
       return report('mismatch','The author is seeking an opportunity.');
@@ -321,7 +355,7 @@ export function assessQuality(store:Store|undefined,post:Candidate,policy:Qualit
   const custom=policy.profile==='Custom'?(policy.usefulTerms??[]).filter(term=>normalize(post.text).includes(normalize(term))).length:0;
   const thin=features.information<2||features.information<6&&(bait||promotional||duplicate||features.stuffed);
   const hiring=intent?.intent==='Opportunities and hiring';
-  const deadline=policy.profile==='Jobs and internships'||hiring?post.text.match(/\b(?:deadline|apply by|closes?)[: ]+(\d{4}-\d{2}-\d{2})\b/i)?.[1]:undefined;
+  const deadline=policy.profile==='Jobs and internships'||hiring?currentOpening(post.text).match(/\b(?:deadline|apply by|closes?)[: ]+(\d{4}-\d{2}-\d{2})\b/i)?.[1]:undefined;
   const expiredDeadline=deadline!==undefined&&Date.parse(deadline+'T23:59:59Z')<now;
   const details=hiring?intent.details:Math.max(matching+custom,intent?.details??0);
   const sparse=hiring&&intent.status==='match'&&details===0;

@@ -249,7 +249,14 @@ export class Store {
     const hourly=daily.filter(at=>at+hour>now);
     const heldUntil=Math.max(this.value('twscrape:hold',0),
       (hourly.at(-limits.hour)??-hour)+hour,(daily.at(-limits.day)??-day)+day);
-    return {hour:{used:hourly.length,limit:limits.hour},day:{used:daily.length,limit:limits.day},heldUntil:heldUntil>now?heldUntil:null};
+    const operations:Record<string,number>={};
+    for(const [stamp,op] of this.value<[number,string][]>('twscrape:operations',[])){
+      if(stamp+day>now&&['search','support','following','lookup','profile','retry','other'].includes(op))
+        operations[op]=(operations[op]??0)+1;
+    }
+    const classified=Object.values(operations).reduce((n,x)=>n+x,0);
+    if(classified&&classified<daily.length)operations.earlier=daily.length-classified;
+    return {...(classified?{operations}:{}),hour:{used:hourly.length,limit:limits.hour},day:{used:daily.length,limit:limits.day},heldUntil:heldUntil>now?heldUntil:null};
   }
   get lists():Watchlist[] {
     return this.all<ListRow>('SELECT w.*, (SELECT count(*) FROM scores s WHERE s.list_id=w.id) AS matches FROM watchlists w ORDER BY created_at,id')
@@ -291,6 +298,10 @@ export class Store {
       language:stale?null:p.language,createdAt:stale?null:p.createdAt,kind:stale?'unknown':p.kind,metrics:stale?unknownMetrics:p.metrics,observedAt:p.observedAt,
       simulated:source==='mock',firstSeenAt:row.first_seen_at,originalUrl:canonicalUrl(source,id),
       collector:provenance[0],...(detail?{provenance}:{}),...((preview||local)&&display?.media?{media:display.media}:{}),
+      ...(detail&&source==='x'?{otherSources:this.all<{id:string}>(`SELECT other.post_id id FROM post_quality q
+        JOIN post_quality other ON other.namespace=q.namespace AND other.group_key=q.group_key
+        WHERE q.namespace=? AND q.post_id=? AND other.post_id<>? ORDER BY other.seen_at DESC LIMIT 12`,source,id,id)
+        .map(({id})=>({id,url:canonicalUrl(source,id)!}))}:{}),
       matches:this.matches(source,id).map(match=>detail?match:{...match,signals:[],unavailable:[],penalties:[]}),
       feedback:this.feedback(source,id),preferences:this.preferences(source,p.authorId),
       ...(detail?{snapshots:stale?[]:this.all<{collected_at:number;metrics:string}>('SELECT collected_at,metrics FROM engagement_snapshots WHERE namespace=? AND post_id=? ORDER BY collected_at DESC LIMIT 20',source,id).map(s=>({collectedAt:s.collected_at,metrics:json(s.metrics)}))}:{})};

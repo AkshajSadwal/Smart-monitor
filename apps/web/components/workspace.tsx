@@ -5,6 +5,7 @@ import {Activity,ArrowRight,Bell,Bookmark,ChevronRight,CircleAlert,Database,Exte
 import {useCallback,useEffect,useId,useRef,useState,type ReactNode} from 'react';
 import {collectorLabel,type Alert,type CollectorId,type HistoryCollectorId,type Overview,type Post,type Settings,type Source,type SourceInfo,type Watchlist} from '../../../packages/contracts/index';
 import {authenticate,label,monitoringLabel,nextCollection,request,statusTone,timestamp,uiHidden,viewPath} from './client';
+import {ListingReview,Opportunity,QuickActions} from './opportunities';
 import {Mascot} from './mascot/mascot';
 import {Watchlists} from './watchlists';
 import {CoverageFields,RequestUsageFields,SettingsPage,SourcesPage} from './preferences';
@@ -19,10 +20,10 @@ const nav=[
   {id:'settings',path:'/settings/',title:'Settings',icon:Settings2},
 ] as const;
 const title={
-  overview:['Dashboard','Your watchlists, recent matches, and monitoring health.'],
+  overview:['Dashboard','Your latest matches and next steps.'],
   watchlists:['Watchlists','Choose what to track and when a match deserves an alert.'],
-  feed:['Post feed','Search matches and see how each post earned its score.'],
-  notifications:['Notifications','Review the matches that crossed your alert rules.'],
+  feed:['Post feed','Review discoveries and return to saved posts.'],
+  notifications:['Notifications','Important matches and daily summaries.'],
   sources:['Data sources','Manage account sign-in and collection connections.'],
   settings:['Settings','Set monitoring, attention, and local data preferences.'],
 };
@@ -69,7 +70,7 @@ export function Workspace({page}:{page:Page}) {
   },[refresh]);
   useEffect(()=>{
     if(page!=='overview'&&page!=='sources')return;
-    const timer=setInterval(()=>{if(!uiHidden())void refresh().catch(()=>{});},30_000);
+    const timer=setInterval(()=>{if(!uiHidden())void refresh().catch(()=>{});},60_000);
     return ()=>clearInterval(timer);
   },[page,refresh]);
   const run=useCallback(async(work:()=>Promise<unknown>,message?:string)=>{
@@ -115,7 +116,7 @@ export function Workspace({page}:{page:Page}) {
         {notice&&<div className="banner good" role="status"><span>{notice}</span><button className="icon-button" aria-label="Dismiss message" onClick={()=>setNotice('')}><X size={16}/></button></div>}
         {!base&&!error&&<div role="status" className="panel empty">Opening your workspace…</div>}
         {!base&&error&&<div className="panel empty"><Radar size={32}/><h2>Open your workspace</h2><p>Open Smart Monitor from the Start menu or the system tray.</p></div>}
-        {base&&page==='overview'&&<Dashboard base={base} updates={updates} open={open} celebrate={celebrate}/>}
+        {base&&page==='overview'&&<Dashboard run={run} busy={busy} base={base} updates={updates} open={open} celebrate={celebrate}/>}
         {base&&page==='watchlists'&&<Watchlists lists={base.lists} accounts={base.sources.find(source=>source.id==='session')?.accounts??[]} settings={base.settings} run={run} busy={busy}/>}
         {base&&page==='feed'&&<Feed source={base.overview.status.source} lists={base.lists} updates={updates} open={open} run={run} busy={busy}/>}
         {base&&page==='notifications'&&<Notifications source={base.overview.status.source} updates={updates} run={run} open={open} busy={busy}/>}
@@ -123,13 +124,13 @@ export function Workspace({page}:{page:Page}) {
         {base&&page==='settings'&&<SettingsPage settings={base.settings} run={run} busy={busy} localX={base.overview.status.source==='session'}/>}
       </div>
     </main>
-    {base&&detail&&<PostDetail key={detail.source+':'+detail.id} selection={detail} embeds={base.settings.officialEmbeds} onClose={close} run={run}/>}
+    {base&&detail&&<PostDetail lists={base.lists} key={detail.source+':'+detail.id} selection={detail} embeds={base.settings.officialEmbeds} onClose={close} run={run}/>}
   </div>;
 }
 export type Run=(work:()=>Promise<unknown>,message?:string)=>Promise<boolean>;
 type Open=(post:{namespace:Source;id:string})=>void;
 
-function Dashboard({base,updates,open,celebrate}:{base:Base;updates:number;open:Open;celebrate:boolean}) {
+function Dashboard({base,updates,open,celebrate,run,busy}:{run:Run;busy:boolean;base:Base;updates:number;open:Open;celebrate:boolean}) {
   const [posts,setPosts]=useState<Post[]|null>(null),[recent,setRecent]=useState<Alert[]|null>(null);
   const [failure,setFailure]=useState('');
   const o=base.overview, status=o.status;
@@ -141,16 +142,21 @@ function Dashboard({base,updates,open,celebrate}:{base:Base;updates:number;open:
       .catch(error=>{if(active)setFailure(error.message);});
     return ()=>{active=false;};
   },[status.source,updates]);
-  const stats=[{name:'Matching posts today',value:o.today,icon:Activity},{name:'High priority today',value:o.priority,icon:Zap},{name:'Active watchlists',value:o.lists,icon:Target},{name:'Unread alerts',value:o.unread,icon:Bell}];
+  const jobs=base.lists.some(l=>l.jobs&&l.enabled);
+  const stats=[{name:'New today',value:o.today,icon:Activity,path:'/feed/'},
+    jobs?{name:'Verified',value:o.verified,icon:Zap,path:'/feed/?view=verified'}:{name:'High priority today',value:o.priority,icon:Zap,path:'/feed/?priority=immediate'},
+    jobs?{name:'Needs verification',value:o.review,icon:Target,path:'/feed/?view=review'}:{name:'Active watchlists',value:o.lists,icon:Target,path:'/watchlists/'},
+    {name:'Saved',value:o.saved,icon:Bookmark,path:'/feed/?view=saved'}];
   return <>
-    <div className="stats">{stats.map(({name,value,icon:Icon})=><section className="panel stat" key={name}><span className="stat-icon"><Icon size={18}/></span><span>{name}</span><strong>{value}</strong></section>)}</div>
+    <div className="stats">{stats.map(({name,value,icon:Icon,path})=><Link className="panel stat" key={name} href={path}><span className="stat-icon"><Icon size={18}/></span><span>{name}</span><strong>{value}</strong></Link>)}</div>
+    {usage?.heldUntil&&<p className="banner">Collection is waiting for request capacity. {status.paused?'Monitoring paused.':'Next eligible check '+nextCollection(status.nextDue,false,usage.heldUntil)}</p>}
     <div className="dashboard-grid">
       <div className="stack">
         <section className="panel">
-          <div className="panel-heading"><div><h2>Top matches</h2><p>Ranked by relevance across your active source.</p></div><Link className="text-link" href="/feed/">View feed <ArrowRight size={16}/></Link></div>
+          <div className="panel-heading"><div><h2>Top matches</h2><p>{o.review?'Check the employer listing before applying.':'From your active watchlists.'}</p></div><Link className="text-link" href="/feed/">View feed <ArrowRight size={16}/></Link></div>
           {failure&&<div className="banner error">{failure}</div>}
           {posts===null?(failure?null:<p role="status" className="subtle">Loading top matches…</p>):posts.length?
-            <div className="post-list">{posts.map(post=><PostRow key={post.id} post={post} open={open}/>)}</div>:
+            <div className="post-list">{posts.map(post=><PostRow run={run} busy={busy} key={post.namespace+post.id} post={post} open={open}/>)}</div>:
             <div className="empty inset"><span className="empty-icon"><ListFilter size={26}/></span><h3>{base.lists.length?'Waiting for matching posts':'Create your first watchlist'}</h3>
               <p>{base.lists.length?'New matches appear here after collection.':'Create a watchlist or try the simulated examples.'}</p>
               <Link className="button" href="/watchlists/">{base.lists.length?'Manage watchlists':<><Plus size={16}/> Create watchlist</>}</Link>
@@ -160,27 +166,31 @@ function Dashboard({base,updates,open,celebrate}:{base:Base;updates:number;open:
       </div>
       <div className="stack">
         <section className="panel collector">
-          <div className="panel-heading"><div><h2>Collector health</h2><p>{collectorLabel[status.source]}</p></div><Signal size={18}/></div>
+          <div className="panel-heading"><div><h2>Monitoring</h2></div><Signal size={18}/></div>
           <Mascot mode={status.error?'SAD':celebrate?'CELEBRATING':base.lists.length?'IDLE':'GREETING'} reduced={base.settings.reduceMotion}/>
+          <p className="subtle">{status.paused?'Paused · start when you’re ready':status.status==='Collecting'?'Checking now…':'Next check · '+nextCollection(status.nextDue,false,usage?.heldUntil)}</p>
+          {o.review>0&&<Link className="text-link" href="/feed/?view=review">Review opportunities <ArrowRight size={15}/></Link>}
+          <details className="explain"><summary>Collection details</summary>
           <dl className="fields"><div><dt>State</dt><dd>{monitoringLabel(status)}</dd></div><div><dt>Last collection success</dt><dd>{timestamp(status.lastSuccess)}</dd></div>
             <div><dt>Next scheduled collection</dt><dd>{nextCollection(status.nextDue,status.status==='Collecting',usage?.heldUntil)}</dd></div>
             <div><dt>Interval</dt><dd>{status.intervalSeconds} sec</dd></div><RequestUsageFields usage={usage}/>
           </dl>
-          <CoverageFields coverage={status.coverage}/>
+          <CoverageFields coverage={status.coverage}/></details>
           {status.error&&<p className="warning">{status.error}</p>}{status.gap&&<p className="warning">{status.gap}</p>}
           <Link className="text-link" href="/sources/">Source details <ArrowRight size={15}/></Link>
         </section>
         <section className="panel"><div className="panel-heading"><div><h2>Recent alerts</h2></div><Bell size={17}/></div>
           {recent===null?(failure?null:<p className="subtle">Loading recent alerts…</p>):recent.length?
             <div className="compact-list">{recent.map(a=><Link key={a.id} href="/notifications/"><span>{a.reason}</span><small>{timestamp(a.decisionAt)} · {label(a.kind)}</small></Link>)}</div>:
-            <p className="subtle">Alerts appear when a match crosses a threshold.</p>}
+            <p className="subtle">No alerts yet.</p>}
         </section>
       </div>
     </div>
   </>;
 }
-function PostRow({post,open,restore}:{post:Post;open:Open;restore?:()=>void}) {
+function PostRow({post,open,restore,run,busy}:{post:Post;run:Run;busy:boolean;open:Open;restore?:()=>void}) {
   const match=post.matches[0],author=post.displayName??(post.handle?`@${post.handle}`:post.simulated?'Simulated author':`X post · ID ${post.id}`);
+  if(match?.eligibility&&post.preview!=='stale')return <Opportunity post={post} job={match.eligibility} open={open} run={run} busy={busy} restore={restore}/>;
   const metrics=Object.entries(post.metrics).filter(([,value])=>value!=null);
   const media=(['photo','video','gif'] as const).flatMap(kind=>{
     const count=post.media?.filter(item=>item.kind===kind).length??0;
@@ -200,33 +210,37 @@ function PostRow({post,open,restore}:{post:Post;open:Open;restore?:()=>void}) {
       {post.collector&&post.collector!=='mock'&&<span className="subtle">{collectorLabel[post.collector]}</span>}
       <span className="post-reason">{match ? <><Target size={14}/> {match.listName}{post.matches.length>1?' +' + (post.matches.length-1):''} · {match.matched.join(', ')}</>:post.preview==='unresolved'?'Awaiting authorized content for matching':'No active match'}</span>
     </button>
-    {(match||post.originalUrl||restore)&&<div className="post-actions">
-      {match&&<span className={`score ${match.classification}`} title={label(match.classification)}><strong>{match.score}</strong><small>score</small></span>}
+    <div className="post-actions">
+      <QuickActions post={post} run={run} busy={busy}/>
       {post.originalUrl&&<a className="button" href={post.originalUrl} target="_blank" rel="noreferrer">Open on X <ExternalLink size={15}/></a>}
-      {restore&&<button className="button" onClick={restore}>Restore to feed</button>}
-    </div>}
+      {restore&&match?.eligibility?.state!=='REJECTED'&&<button className="button" onClick={restore}>Restore to feed</button>}
+    </div>
   </article>;
 }
-const blankFilters={q:'',listId:'',priority:'',kind:'',sort:'recent',visibility:'visible'};
-function HistorySourceFilter({value,change}:{value:HistoryCollectorId|'';change:(value:HistoryCollectorId|'')=>void}) {
+const views={all:'All results',verified:'Verified',review:'Needs verification',saved:'Saved',recent:'Last 24 hours'};
+const blankFilters={view:'all',q:'',listId:'',priority:'',kind:'',sort:'recent',visibility:'visible'};
+function HistorySourceFilter({value,change,all}:{all?:boolean;value:HistoryCollectorId|'';change:(value:HistoryCollectorId|'')=>void}) {
   return <label>Source<select value={value} onChange={event=>change(event.target.value as HistoryCollectorId|'')}>
-    <option value="">Active source</option>{Object.entries(collectorLabel).map(([id,label])=><option key={id} value={id}>{label}</option>)}
+    <option value="">{all?'All sources':'Active source'}</option>{Object.entries(collectorLabel).map(([id,label])=><option key={id} value={id}>{label}</option>)}
   </select></label>;
 }
 function Feed({source,lists,updates,open,run,busy}:{source:CollectorId;lists:Watchlist[];updates:number;open:Open;run:Run;busy:boolean}) {
   const [filters,setFilters]=useState(blankFilters),[items,setItems]=useState<Post[]>([]),[cursor,setCursor]=useState<string|null>(null);
   const [sourceFilter,setSourceFilter]=useState<HistoryCollectorId|''>('');
   useEffect(()=>{
-    if(new URLSearchParams(window.location.search).get('collector')==='manual')setSourceFilter('manual');
+    const params=new URLSearchParams(window.location.search),view=params.get('view');
+    if(params.get('collector')==='manual')setSourceFilter('manual');
+    if(view&&Object.hasOwn(views,view))setFilters({...blankFilters,view});
+    if(params.get('priority')==='immediate')setFilters({...blankFilters,priority:'immediate'});
   },[]);
   const [pending,setPending]=useState<PageData<Post>|null>(null),[error,setError]=useState(''),[generation,setGeneration]=useState(0);
   const [loading,setLoading]=useState(true);
   const selected=sourceFilter||source;
-  const query=new URLSearchParams({collector:selected,...Object.fromEntries(Object.entries(filters).filter(([,v])=>v))}).toString();
+  const query=new URLSearchParams({...(filters.view==='saved'&&!sourceFilter?{}:{collector:selected}),...Object.fromEntries(Object.entries(filters).filter(([,v])=>v))}).toString();
   const queryRef=useRef('');
   const shown=useRef<Post[]>([]);
   useEffect(()=>{
-    const interval=setInterval(()=>{if(!uiHidden())setGeneration(value=>value+1);},30_000);
+    const interval=setInterval(()=>{if(!uiHidden())setGeneration(value=>value+1);},60_000);
     return ()=>clearInterval(interval);
   },[]);
   useEffect(()=>{
@@ -258,25 +272,31 @@ function Feed({source,lists,updates,open,run,busy}:{source:CollectorId;lists:Wat
     } catch(error){setError((error as Error).message);setGeneration(n=>n+1);}
   };
   return <section className="panel">
+    <div className="feed-tabs" role="group" aria-label="View results">
+      {Object.entries(views).map(([view,name])=><button key={view} aria-pressed={filters.view===view&&filters.visibility==='visible'} onClick={()=>{
+        if(view!==filters.view||filters.visibility!=='visible')setLoading(true);
+        setFilters({...blankFilters,view});
+      }}>{name}</button>)}
+    </div>
     <div className="toolbar">
-      <label className="grow">Search<input value={filters.q} onChange={e=>setFilters({...filters,q:e.target.value})} maxLength={200} placeholder={selected==='mock'?'Post text or author':'X post ID'}/></label>
-      <HistorySourceFilter value={sourceFilter} change={setSourceFilter}/>
-      <label>Show<select value={filters.visibility} onChange={e=>{setFilters({...filters,visibility:e.target.value});setLoading(true);}}>
+      <label className="grow">Search<input value={filters.q} onChange={e=>setFilters({...filters,q:e.target.value})} maxLength={200} placeholder={selected==='mock'?'Post text or author':'Post ID or saved excerpt'}/></label>
+      <HistorySourceFilter all={filters.view==='saved'} value={sourceFilter} change={setSourceFilter}/>
+      <label>Show<select value={filters.visibility} onChange={e=>{setFilters({...filters,view:'all',visibility:e.target.value});setLoading(true);}}>
         <option value="visible">Matching posts</option><option value="filtered">Filtered posts</option>
       </select></label>
       <label>Watchlist<select value={filters.listId} onChange={e=>setFilters({...filters,listId:e.target.value})}><option value="">All watchlists</option>{lists.map(l=><option value={l.id} key={l.id}>{l.name}</option>)}</select></label>
-      <label>Priority<select value={filters.priority} onChange={e=>setFilters({...filters,priority:e.target.value})}><option value="">All priorities</option>{['immediate','standard','delayed','silent'].map(s=><option key={s} value={s}>{label(s)}</option>)}</select></label>
+      <details className="more-filters"><summary>More filters</summary><label>Priority<select value={filters.priority} onChange={e=>setFilters({...filters,priority:e.target.value})}><option value="">All priorities</option>{['immediate','standard','delayed','silent'].map(s=><option key={s} value={s}>{label(s)}</option>)}</select></label>
       <label>Post kind<select value={filters.kind} onChange={e=>setFilters({...filters,kind:e.target.value})}><option value="">All kinds</option>{['original','reply','repost','quote','unknown'].map(s=><option key={s} value={s}>{s}</option>)}</select></label>
-      <label>Sort<select value={filters.sort} onChange={e=>setFilters({...filters,sort:e.target.value})}><option value="recent">Most recent</option><option value="score">Highest score</option></select></label>
+      <label>Sort<select value={filters.sort} onChange={e=>setFilters({...filters,sort:e.target.value})}><option value="recent">Most recent</option><option value="score">Best match</option></select></label></details>
     </div>
     {error&&<div className="banner error">{error}</div>}
     {pending&&<button className="button update" onClick={()=>{shown.current=pending.items;setItems(pending.items);setCursor(pending.cursor??null);setPending(null);}}>Show {pending.items.filter(p=>!shown.current.some(s=>s.id===p.id)).length} new posts</button>}
-    {loading?<p role="status" className="subtle">Loading posts…</p>:items.length?<div className="post-list">{items.map(post=><PostRow key={post.id} post={post} open={open}
-      restore={!busy&&post.filteredReason&&!['Published time unavailable','Older than your selected date limit','Publication time is in the future','Matching watchlist is paused','Closed applications','Author muted','Collected under another X account'].includes(post.filteredReason)?
+    {loading?<p role="status" className="subtle">Loading posts…</p>:items.length?<div className="post-list">{items.map(post=><PostRow run={run} busy={busy} key={post.namespace+post.id} post={post} open={open}
+      restore={!busy&&filters.visibility==='filtered'&&post.feedback.rating!=='irrelevant'&&post.filteredReason&&!['Published time unavailable','Older than your selected date limit','Publication time is in the future','Matching watchlist is paused','Closed applications','Author muted','Collected under another X account'].includes(post.filteredReason)?
         ()=>void run(()=>request(`/posts/${post.namespace}/${post.id}/restore`,'PUT',{restored:true}),'Post restored to the feed.'):undefined}/>)}</div>:
-      <div className="empty"><Activity size={26}/><h3>{error?'Posts could not be loaded':filters.visibility==='filtered'?'No filtered posts':'No matches to show'}</h3>
+      <div className="empty"><Activity size={26}/><h3>{error?'Posts could not be loaded':filters.visibility==='filtered'?'No filtered posts':filters.view==='saved'?'No saved posts':filters.view==='verified'?'No verified matches yet':'No matches to show'}</h3>
         {error?<button className="button" onClick={()=>{setLoading(true);setGeneration(n=>n+1);}}>Try again</button>:
-          <p>{filters.visibility==='filtered'?'Posts hidden by watchlist or quality rules appear here.':'Change the filters or wait for the next collection.'}</p>}</div>}
+          <p>{filters.visibility==='filtered'?'Posts hidden by watchlist or quality rules appear here.':filters.view==='saved'?'Use Save on a result to find it here.':filters.view==='verified'?'Review a listing under Needs verification first.':'Change the filters or wait for the next collection.'}</p>}</div>}
     {cursor&&!pending&&<button className="button update" onClick={()=>void more()}>Load more</button>}
   </section>;
 }
@@ -316,7 +336,7 @@ function Notifications({source,updates,run,open,busy}:{source:CollectorId;update
     </div>
     {error&&<div className="banner error">{error}</div>}
     {!loaded?(error?null:<p role="status" className="subtle">Loading notifications…</p>):alerts.length?alerts.map(a=><article className="alert-row" key={a.id}><span className={`alert-icon ${a.readAt===null?'unread':''}`}><Bell size={18}/></span>
-      <div><strong>{a.reason}</strong><div className="subtle">{label(a.kind)}{a.kind!=='digest'&&` · Score ${a.score}`} · {timestamp(a.decisionAt)}{a.namespace==='mock'?' · Simulated':''}</div>
+      <div><strong>{a.reason}</strong><div className="subtle">{a.reason.startsWith('Obsolete')?'Archived alert':<>{label(a.kind)}</>} · {timestamp(a.decisionAt)}{a.namespace==='mock'?' · Simulated':''}</div>
         {a.kind==='digest'?<div className="actions">{a.entries?.map(entry=><button className="button" key={entry.id} onClick={()=>{void run(()=>mark(a,true));open(entry);}}>{entry.title}</button>)}</div>:<small>{label(a.dispatchState)}</small>}
       </div>
       <div className="actions">{a.originalUrl?<a className="button" href={a.originalUrl} target="_blank" rel="noreferrer" onClick={()=>void run(()=>mark(a,true))}>Open on X <ExternalLink size={15}/></a>:
@@ -342,7 +362,7 @@ export function Modal({title,children,close}:{title:string;children:ReactNode;cl
     <div className="dialog-content"><header><h2>{title}</h2><button className="icon-button" onClick={close} aria-label="Close dialog"><X size={22}/></button></header>{children}</div>
   </dialog>;
 }
-function PostDetail({selection,embeds,onClose,run}:{selection:{source:Source;id:string};embeds:boolean;onClose:()=>void;run:Run}) {
+function PostDetail({selection,embeds,onClose,run,lists}:{lists:Watchlist[];selection:{source:Source;id:string};embeds:boolean;onClose:()=>void;run:Run}) {
   const [post,setPost]=useState<Post|null>(null),[error,setError]=useState('');
   const [showEmbed,setShowEmbed]=useState(false);
   const path=`/posts/${selection.source}/${encodeURIComponent(selection.id)}`;
@@ -355,6 +375,9 @@ function PostDetail({selection,embeds,onClose,run}:{selection:{source:Source;id:
       <div className="post-meta"><strong>{post.displayName??(post.handle?`@${post.handle}`:post.simulated?'Simulated author':`X post · ID ${post.id}`)}</strong>{post.handle&&post.displayName&&<span>@{post.handle}</span>}{post.simulated&&<span className="chip">Simulated</span>}</div>
       {post.preview==='user-shared'&&<p className="subtle">User-shared excerpt</p>}
       {post.preview==='manual-import'&&<p className="subtle">Manual import</p>}
+      {post.preview!=='stale'&&<ListingReview post={post} lists={lists} path={path} run={run} load={load}/>}
+      {!!post.otherSources?.length&&<details className="explain"><summary>Other posts about this opportunity ({post.otherSources.length})</summary>
+        {post.otherSources.map(({id,url})=><p key={id}><a href={url} target="_blank" rel="noreferrer" className="text-link">Open post {id} on X</a></p>)}</details>}
       <p className="detail-copy">{post.text??'Post text unavailable here.'}</p>
       {post.preview==='unresolved'&&!post.matches.length&&<p className="subtle">The monitor is awaiting authorized post content before evaluating watchlist rules.</p>}
       {post.preview==='stale'&&<p className="subtle">Cached X metadata has expired. Open the original for the current post.</p>}
@@ -372,7 +395,7 @@ function PostDetail({selection,embeds,onClose,run}:{selection:{source:Source;id:
           <button className="button" onClick={()=>setShowEmbed(true)}>Agree and load X embed</button>}
       </details>}
       <div className="metrics">{Object.entries(post.metrics).map(([key,value])=><div key={key}><small>{key}</small><strong>{value===null?'Unknown':value.toLocaleString()}</strong></div>)}</div>
-      {post.matches.map(match=><details key={match.listId} className="explain" open><summary>{match.score} · {label(match.classification)} · {match.listName}</summary>
+      {post.matches.map(match=><details key={match.listId} className="explain" open={!match.eligibility}><summary>{match.score} · {label(match.classification)} · {match.listName}</summary>
         <p>Matched {match.matched.join(', ')}</p>{match.previousScore!==undefined&&<p>Previous score {match.previousScore}</p>}{match.suppression&&<p className="warning">{match.suppression}</p>}
         <dl className="fields">{match.signals.map(signal=><div key={signal.key}><dt>{label(signal.key)}{signal.detail&&<small>{signal.detail}</small>}</dt><dd>{signal.value.toFixed(2)} × {signal.weight}</dd></div>)}</dl>
         {match.quality&&<><p className="subtle">Quality score {match.quality.score}/100{match.quality.restored?' · Restored by you':''}</p>
@@ -390,7 +413,7 @@ function PostDetail({selection,embeds,onClose,run}:{selection:{source:Source;id:
         {(['useful','irrelevant','spam','duplicate','misleading'] as const).map(rating=><button className="button" key={rating} aria-pressed={post.feedback.rating===rating} onClick={()=>void run(async()=>{await request(path+'/feedback','PUT',{...post.feedback,rating:post.feedback.rating===rating?null:rating});await load();})}>
           {{useful:'Useful',irrelevant:'Not relevant',spam:'Spam',duplicate:'Duplicate content',misleading:'Misleading content'}[rating]}
         </button>)}
-        <button className="button" aria-pressed={post.feedback.favorite} onClick={()=>void run(async()=>{await request(path+'/feedback','PUT',{...post.feedback,favorite:!post.feedback.favorite});await load();})}><Bookmark size={16}/> Favorite post</button>
+        <button className="button" aria-pressed={post.feedback.favorite} onClick={()=>void run(async()=>{await request(path+'/feedback','PUT',{...post.feedback,favorite:!post.feedback.favorite});await load();})}><Bookmark size={16}/> Save post</button>
         {post.authorId&&(['favorite','muted','trusted'] as const).map(key=><button className="button" aria-pressed={!!post.preferences[key]} key={key} onClick={()=>void run(async()=>{await request(`/authors/${post.namespace}/${post.authorId}/preferences`,'PUT',{...post.preferences,[key]:!post.preferences[key]});await load();})}>
           {key==='favorite'?'Favorite author':key==='trusted'?post.preferences.trusted?'Remove author trust':'Trust this author':post.preferences.muted?'Unmute author':'Mute author'}
         </button>)}

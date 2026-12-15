@@ -121,3 +121,15 @@ CODEX.md
 .idea/
 .DS_Store
 Thumbs.db
+
+# Private working material and local exports
+/docs/
+/Internship-Search/
+screenshots/
+benchmarks-local/
+watchlists.json
+collected-posts*.json
+private-tracker*.*
+*.sqlite-backup
+*.tmp
+*.temp

@@ -16,18 +16,22 @@ export function SourcesPage({sources,monitor,reduced,run,busy}:{sources:SourceIn
   const simulated=sources.find(source=>source.id==='mock');
   const select=(source:SourceInfo)=>void run(()=>request(`/sources/${source.id}/active`,'PUT'),`Selected ${collectorLabel[source.id]}.`);
   return <div className="stack">
-    <div className="grid two">
+    <div className="source-grid">
       {local&&<section className="panel form-stack">
         <div className="panel-heading"><div><h2>Local X Account</h2><p>Sign in directly on X in a separate desktop window.</p></div><span className="stat-icon"><Database size={18}/></span></div>
         <dl className="fields">
-          <div><dt>Collection engine</dt><dd>{local.pythonWorker?.startsWith('Ready')?'Ready':'Unavailable'}</dd></div>
           <div><dt>Automatic collection</dt><dd>{local.collectionPermission===false?'Off':local.status==='Unsupported'?'Unavailable':local.status}</dd></div>
           <div><dt>Monitoring state</dt><dd>{local.collectionPermission===false?'Not enabled':local.status==='Unsupported'?
             (local.browser?.available?'Collection unavailable':'Desktop app required'):!local.active?'Not selected':monitoringLabel(monitor)}</dd></div>
           <SourceStats source={local} collecting={local.active&&monitor.status==='Collecting'}/>
-          <RequestUsageFields usage={local.requestUsage}/>
           <div><dt>Manually saved posts</dt><dd>{local.manualPosts??0}</dd></div>
         </dl>
+        <details className="explain"><summary>Advanced · request usage and collection</summary>
+          <dl className="fields"><RequestUsageFields usage={local.requestUsage}/>
+            <div><dt>Collection engine</dt><dd>{local.pythonWorker??'Unavailable'}</dd></div>
+          </dl>
+          <CoverageFields coverage={monitor.coverage}/>
+        </details>
         {local.status==='Unsupported'&&<p className="warning">Automatic X collection requires X authorization. You can still share or import posts manually.</p>}
         {local.collectionPermission!==undefined&&<div className="explain form-stack">
           {local.collectionPermission===false&&<>
@@ -87,7 +91,7 @@ export function SourcesPage({sources,monitor,reduced,run,busy}:{sources:SourceIn
       <div className="panel-heading"><div><h2>Monitoring</h2><p>{collectorLabel[monitor.source]} · {monitoringLabel(monitor)}</p></div><Mascot mode={monitor.error?'ERROR':'IDLE'} reduced={reduced}/></div>
       {(monitor.error||monitor.gap)&&<p className="warning">{monitor.gap??monitor.error}</p>}
       <dl className="fields"><div><dt>Polling interval</dt><dd>{monitor.intervalSeconds} seconds</dd></div></dl>
-      <CoverageFields coverage={monitor.coverage}/>
+      <Link className="text-link" href="/settings/">Change frequency</Link>
     </section>
     {share&&<SharePost busy={busy} close={()=>setShare(false)} run={run}/>}
     {importOpen&&<ImportPosts busy={busy} close={()=>setImportOpen(false)} run={run}/>}
@@ -154,9 +158,11 @@ function SourceStats({source,collecting}:{source:SourceInfo;collecting:boolean})
 
 export function RequestUsageFields({usage}:{usage?:RequestUsage}) {
   if(!usage)return null;
+  const names:Record<string,string>={search:'Search pages',support:'Supporting requests',lookup:'Engagement refresh',following:'Following sync',profile:'Session checks',retry:'Repeated requests',other:'Other',earlier:'Before breakdown'};
   return <>
     <div><dt>Requests in the last hour</dt><dd>{usage.hour.used} / {usage.hour.limit}</dd></div>
     <div><dt>Requests in the last 24 hours</dt><dd>{usage.day.used} / {usage.day.limit}</dd></div>
+    {Object.entries(usage.operations??{}).map(([key,count])=><div key={key}><dt>{names[key]??'Other'} · 24h</dt><dd>{count}</dd></div>)}
     {usage.heldUntil!==null&&<div><dt>Request hold until</dt><dd>{timestamp(usage.heldUntil)}</dd></div>}
   </>;
 }
@@ -233,6 +239,13 @@ export function SettingsPage({settings,run,busy,localX}:{settings:ProfileSetting
   const [notificationTest,setNotificationTest]=useState('');
   const [erase,setErase]=useState<{nonce:string;profile:string;posts:number;lists:number}|null>(null),[erased,setErased]=useState(false);
   useEffect(()=>{void request<Preference[]>('/authors/preferences').then(setAuthors).catch(e=>setFeedback(e.message));},[]);
+  const [clearing,setClearing]=useState(false);
+  const exportData=()=>run(async()=>{
+    const data=await request('/data/export');
+    const url=URL.createObjectURL(new Blob([JSON.stringify(data,null,2)],{type:'application/json'}));
+    const a=document.createElement('a');a.href=url;a.download='smart-monitor-settings.json';a.click();
+    setTimeout(()=>URL.revokeObjectURL(url),30000);
+  });
   const set=<K extends keyof Settings>(key:K,value:Settings[K])=>setDraft({...draft,[key]:value});
   async function save(event:FormEvent) {
     event.preventDefault();
@@ -245,42 +258,62 @@ export function SettingsPage({settings,run,busy,localX}:{settings:ProfileSetting
   if(erased)return <section className="panel empty"><h2>Local profile erased</h2><p>Reopen Smart Monitor to start a new session.</p></section>;
   return <div className="stack">
     <form className="stack" onSubmit={save}>
-      <section className="panel form-stack"><h2>Monitoring and alerts</h2><div className="form-grid">
-        <label>Polling interval (seconds)<input type="number" min={minimum} max={3600} required value={draft.intervalSeconds} onChange={e=>set('intervalSeconds',+e.target.value)}/>
-          <small className="subtle">Default {DEFAULT_POLL_SECONDS} seconds · Minimum {minimum} seconds</small>
-        </label>
-        <label>Daily notification cap<input type="number" min={0} max={1000} value={draft.dailyCap} onChange={e=>set('dailyCap',+e.target.value)}/></label>
-        <label className="check"><input type="checkbox" checked={draft.nativeNotifications} onChange={e=>set('nativeNotifications',e.target.checked)}/> Desktop notifications</label>
-        <label className="check"><input type="checkbox" checked={draft.digest} onChange={e=>set('digest',e.target.checked)}/> Show a daily digest of feed-only matches</label>
+      <section className="panel form-stack"><h2>General</h2><div className="form-grid">
+        <label>Alert delivery<select value={draft.alerts??'all'} onChange={e=>set('alerts',e.target.value as Settings['alerts'])}>
+          <option value="all">All eligible matches</option><option value="important">Important matches only</option>
+          <option value="summary">Daily summary in Notifications</option><option value="off">Off</option>
+        </select></label>
+        <label className="check"><input type="checkbox" checked={draft.reduceMotion} onChange={e=>set('reduceMotion',e.target.checked)}/> Reduce motion</label>
+        <label className="check"><input type="checkbox" disabled={draft.alerts==='summary'||draft.alerts==='off'} checked={draft.nativeNotifications} onChange={e=>set('nativeNotifications',e.target.checked)}/> Desktop notifications</label>
+        <label className="check"><input type="checkbox" disabled={draft.alerts==='off'} checked={draft.digest} onChange={e=>set('digest',e.target.checked)}/> Daily digest of feed-only matches, including unverified leads</label>
         <label className="check"><input type="checkbox" checked={draft.simulatedNotifications} onChange={e=>set('simulatedNotifications',e.target.checked)}/> Allow desktop notifications for simulated posts</label>
         <label className="check"><input type="checkbox" checked={draft.quiet.enabled} onChange={e=>set('quiet',{...draft.quiet,enabled:e.target.checked})}/> Enable quiet hours</label>
-        <label>Quiet hours start<input type="time" required value={draft.quiet.start} onChange={e=>set('quiet',{...draft.quiet,start:e.target.value})}/></label>
+        {draft.quiet.enabled&&<><label>Quiet hours start<input type="time" required value={draft.quiet.start} onChange={e=>set('quiet',{...draft.quiet,start:e.target.value})}/></label>
         <label>Quiet hours end<input type="time" required value={draft.quiet.end} onChange={e=>set('quiet',{...draft.quiet,end:e.target.value})}/></label>
         <label>Alert time zone<input required value={draft.quiet.zone} onChange={e=>set('quiet',{...draft.quiet,zone:e.target.value})}/>
-          <small>Use a region and city, such as Asia/Kolkata, or UTC.</small></label>
+          <small>Use a region and city, such as Asia/Kolkata, or UTC.</small></label></>}
       </div><button type="button" className="button" disabled={busy} onClick={()=>void run(async()=>{
         setNotificationTest('');
         const {result}=await request<{result:string}>('/notifications/test','POST');
         setNotificationTest(result==='submitted'?'Submitted to the operating system. Check that the notification appeared.':'The operating system did not accept the test notification.');
       })}>Send test notification</button>
       {notificationTest&&<p role="status">{notificationTest}</p>}
-      <p className="subtle">If you don’t see a banner, check the system’s notification permission for Smart Monitor and turn off Do Not Disturb temporarily.</p></section>
-      <section className="panel form-stack"><h2>Freshness and quality</h2>
+      <p className="subtle">Closing the window keeps monitoring in the tray. Use Launch at login there to start automatically.</p></section>
+      <section className="panel form-stack"><div className="panel-heading"><h2>Monitoring</h2><Link className="text-link" href="/sources/">Manage accounts</Link></div>
+        <label>Polling interval (seconds)<input type="number" min={minimum} max={3600} required value={draft.intervalSeconds} onChange={e=>set('intervalSeconds',+e.target.value)}/>
+          <small className="subtle">{+(draft.intervalSeconds/60).toFixed(1)} minutes · Default {DEFAULT_POLL_SECONDS} seconds · Minimum {minimum} seconds</small>
+        </label>
         <FreshnessFields value={draft.freshness} change={value=>set('freshness',value)}/>
         <QualityFields value={draft.quality} change={value=>set('quality',value)}/>
       </section>
-      <section className="panel form-stack"><h2>Relevance weights</h2><div className="form-grid">{Object.entries(draft.weights).map(([key,value])=><label key={key}>{label(key)}<input type="number" min={key==='term'?1:0} max={100} value={value} onChange={e=>set('weights',{...draft.weights,[key]:+e.target.value})}/></label>)}</div>
+      <section className="panel form-stack"><div className="panel-heading"><h2>Preferences</h2><Link className="text-link" href="/watchlists/">Roles, skills and requirements</Link></div>
         <label>Important terms, separated by commas<input value={important} onChange={e=>setImportant(e.target.value)}/></label>
       </section>
-      <section className="panel form-stack"><h2>Application and local data</h2><div className="form-grid">
+      <details className="panel advanced"><summary>Advanced · ranking and optional requests</summary><div className="form-stack">
+        <label>Daily notification cap<input type="number" min={0} max={1000} value={draft.dailyCap} onChange={e=>set('dailyCap',+e.target.value)}/></label>
+        <p className="subtle">Automatic skips optional X requests when all active watchlists check vacancies. Older post previews can expire after 24 hours.</p>
+        <div className="form-grid">{(['followingSync','engagementRefresh'] as const).map(key=><label key={key}>{key==='followingSync'?'Following sync':'Engagement refresh'}<select value={String(draft[key]??'auto')} onChange={e=>set(key,e.target.value==='auto'?null:e.target.value==='true')}>
+          <option value="auto">Automatic</option><option value="true">On</option><option value="false">Off</option>
+        </select></label>)}</div>
+        <h3>Relevance weights</h3><div className="form-grid">{Object.entries(draft.weights).map(([key,value])=><label key={key}>{label(key)}<input type="number" min={key==='term'?1:0} max={100} value={value} onChange={e=>set('weights',{...draft.weights,[key]:+e.target.value})}/></label>)}</div>
+      </div></details>
+      <section className="panel form-stack"><h2>Privacy and data</h2><div className="form-grid">
         <label>Retention (days)<input type="number" min={1} max={90} value={draft.retentionDays} onChange={e=>set('retentionDays',+e.target.value)}/></label>
-        <label className="check"><input type="checkbox" checked={draft.reduceMotion} onChange={e=>set('reduceMotion',e.target.checked)}/> Reduce motion</label></div>
+      </div>
         <label className="check"><input type="checkbox" checked={draft.officialEmbeds} onChange={e=>set('officialEmbeds',e.target.checked)}/> Offer official X embeds on request, where authorized</label>
-        <p className="subtle">Use the Smart Monitor system tray menu to start the app when you sign in.</p>
+        <div className="actions"><button type="button" className="button" disabled={busy} onClick={()=>void exportData()}>Export settings, lists and saved IDs</button>
+          <button type="button" className="button" onClick={()=>setClearing(true)}>Clear unsaved history</button></div>
         <p className="subtle">Posts and watchlists are saved on this device. The local history database is not encrypted at rest.</p>
         <div><button className="button primary" type="submit" disabled={busy}>Save settings</button></div>
       </section>
     </form>
+    {clearing&&<Modal title="Clear unsaved history" close={()=>{setClearing(false);setConfirmation('');}}>
+      <p>Pause monitoring first. This permanently removes unsaved posts and their feedback. Saved posts, alert records, watchlists, accounts and request limits stay on this device.</p>
+      <label>Type CLEAR<input value={confirmation} onChange={e=>setConfirmation(e.target.value)}/></label>
+      <button className="button danger" disabled={busy||confirmation!=='CLEAR'} onClick={async()=>{
+        setClearing(false);setConfirmation('');await run(()=>request('/data/clear-history','POST',{confirm:confirmation}),'Unsaved history cleared.');
+      }}>Delete unsaved posts</button>
+    </Modal>}
     <section className="panel form-stack"><h2>Author preferences</h2>{feedback&&<p className="warning">{feedback}</p>}
       {!authors.length?<p className="subtle">Trust, favorite, or mute an author from their post details.</p>:authors.map(author=><div className="preference-row" key={author.namespace+author.id}><strong>{author.handle?'@'+author.handle:author.id}</strong><span className="subtle">{author.namespace==='mock'?'Simulated':'X'}</span>
         <div className="actions">{(['favorite','muted','trusted'] as const).map(key=><button key={key} className="button" aria-pressed={author[key]} disabled={busy} onClick={()=>void run(async()=>{

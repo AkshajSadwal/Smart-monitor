@@ -2,7 +2,7 @@
   "name": "@monitor/desktop",
   "productName": "Smart Monitor",
   "desktopName": "smart-monitor.desktop",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "main": "main.cjs",
   "description": "Local-first topic and post monitoring",

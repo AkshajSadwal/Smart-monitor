@@ -5,7 +5,7 @@ import {fileURLToPath} from 'node:url';
 import {resolve,join} from 'node:path';
 import {Monitor} from '../../apps/service/monitor';
 import {Store} from '../../apps/service/storage';
-import {unknownMetrics,watchlist} from '../../packages/contracts/index';
+import {defaultJobs,defaults,unknownMetrics,watchlist} from '../../packages/contracts/index';
 
 const root=resolve('.local');
 let profile:string;
@@ -280,6 +280,7 @@ test('local source controls validate sharing and import posts from a JSON file',
   await expect(page.getByRole('heading',{name:'Official X API',exact:true})).toHaveCount(0);
   await expect(page.getByRole('heading',{name:'Simulated',exact:true})).toBeVisible();
   await expect(page.getByText('Automatic X collection requires X authorization.',{exact:false})).toBeVisible();
+  await page.getByText('Advanced · request usage and collection').click();
   await expect(page.getByText('Collection engine',{exact:true})).toBeVisible();
   await expect(page.getByRole('button',{name:'Allow automatic collection'})).toHaveCount(0);
   await expect(page.getByRole('button',{name:'Enable collection'})).toHaveCount(0);
@@ -334,6 +335,112 @@ test('local source controls validate sharing and import posts from a JSON file',
   await page.getByRole('button',{name:'Agree and load X embed'}).click();
   await expect(page.frameLocator('iframe[title="Official X post"]').getByText('Fixture widget loaded')).toBeVisible();
   expect(widgetRequests).toBe(1);
+});
+
+test('guided discovery, local verification, saved and dismissed views',async({page})=>{
+  test.setTimeout(80000);
+  const store=new Store(join(profile,'monitor.sqlite')),now=Date.now();
+  try{
+    store.set('preferences',{...defaults,reduceMotion:true});
+    store.run("UPDATE data_sources SET active=0");
+    store.run("UPDATE data_sources SET active=1 WHERE id='session'");
+    const list=store.saveList(watchlist.parse({name:'Software internships',terms:[{direction:'include',kind:'related',text:'intern'}],
+      jobs:{...defaultJobs,mode:'Remote',roles:['Software','Backend'],skills:['React','TypeScript','SQL'],employment:'Internship',beginner:true,minimum:800,currency:'EUR'},
+      quality:{...defaults.quality,profile:'Jobs and internships'}}),now);
+    const monitor=new Monitor(store,()=>now);
+    for(const [i,text] of [
+      'Pine Studio is hiring a Backend Intern. Remote worldwide. EUR 1300/month. No experience required. Skills: TypeScript, SQL. Apply now.',
+      'Blue Finch is hiring a Frontend Intern. Fully remote. React and TypeScript. Apply via careers. Applications close 2031-02-15.',
+      'Harbor is hiring a Software Intern. Mandatory office attendance. Apply now.'
+    ].entries()){
+      const id=String(181000+i);
+      monitor.ingest({namespace:'x',id,canonicalId:id,collector:'session',text,authorId:id,displayName:null,handle:null,
+        createdAt:now-(2+i)*3600000,observedAt:now,observation:'website:twscrape:'+id,kind:'original',language:'en',metrics:unknownMetrics},[list],now,false,true);
+    }
+  }finally{store.close();}
+  const shot=async(name:string)=>{
+    if(!process.env.MONITOR_SCREENSHOTS)return;
+    await page.screenshot({path:join(root,'v2-shots',name+'.png'),animations:'disabled',fullPage:true});
+  };
+  const navigate=async(name:string)=>page.getByRole('link',{name,exact:true}).first().click();
+  await page.setViewportSize({width:1280,height:850});
+  await page.goto(cli('open','--print'));
+  await navigate('Post feed');
+  await page.getByRole('combobox',{name:'Source',exact:true}).selectOption('session');
+  const cards=page.locator('.opportunity');
+  await expect(cards).toHaveCount(2);
+  await cards.first().getByRole('button',{name:'Save',exact:true}).click();
+  await expect(cards.first().getByRole('button',{name:'Saved'})).toBeVisible();
+  await page.getByRole('button',{name:'Saved',exact:true}).first().click();
+  await expect(cards).toHaveCount(1);
+  await cards.first().getByText('View & verify').click();
+  const dialog=page.getByRole('dialog');
+  await dialog.getByLabel('Official listing URL').fill('https://careers.example/jobs/22?utm_source=sample');
+  await dialog.getByText('Extract from pasted listing').click();
+  await dialog.getByLabel('Public listing text only',{exact:false}).fill('Pine Studio is hiring a Backend Intern. Remote worldwide. EUR 1300/month.');
+  await dialog.getByText('Extract details').click();
+  await expect(dialog.getByLabel('Guaranteed monthly base',{exact:false})).toHaveValue('1300');
+  await dialog.getByRole('checkbox').check();
+  await dialog.getByRole('button',{name:'Save review'}).click();
+  await expect(dialog.getByRole('heading',{name:/Verified by you/})).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button',{name:'Verified',exact:true}).click();
+  await expect(cards).toHaveCount(1);
+  await page.getByRole('button',{name:'All results'}).click();
+  await expect(cards).toHaveCount(2);
+  await shot('feed');
+  await page.setViewportSize({width:360,height:760});
+  await expect.poll(()=>page.evaluate(()=>document.documentElement.scrollWidth)).toBe(360);
+  await shot('mobile');
+  await page.setViewportSize({width:1280,height:850});
+  await cards.last().getByText('Dismiss').click();
+  await expect(cards).toHaveCount(1);
+  await page.getByRole('combobox',{name:'Show',exact:true}).selectOption('filtered');
+  await cards.getByText('Undo dismissal').click();
+  await expect(cards).toHaveCount(1);
+  await navigate('Watchlists');
+  await page.getByText('Guided setup').click();
+  await dialog.getByRole('combobox',{name:'Topic',exact:true}).selectOption('Jobs and internships');
+  await dialog.getByLabel('Desired roles').fill('Frontend, mobile');
+  await dialog.getByText('Review watchlist').click();
+  await expect(dialog.getByText('Vacancy requirements',{exact:true})).toBeVisible();
+  await shot('guided');
+  await dialog.getByRole('combobox',{name:'Employment',exact:true}).selectOption('Internship');
+  await dialog.getByText('Save watchlist').click();
+  await expect(dialog).toHaveCount(0);
+  await expect(page.getByRole('heading',{name:'Frontend · mobile'})).toBeVisible();
+  await shot('watchlists');
+  for(const [link,file] of [['Overview','home'],['Notifications','alerts'],['Data sources','sources'],['Settings','settings']]){
+    await navigate(link);
+    await expect(page.getByRole('heading',{level:1,name:link==='Overview'?'Dashboard':link,exact:true})).toBeVisible();
+    await expect(page.locator('.content .panel').first()).toBeVisible();
+    await expect(page.getByText(/Loading (top matches|notifications)/)).toHaveCount(0);
+    await shot(file);
+  }
+  const download=page.waitForEvent('download');
+  await page.getByRole('button',{name:/Export settings/}).click();
+  const savedFile=await download;
+  const data=JSON.parse(readFileSync((await savedFile.path())!,'utf8'));
+  expect(data.saved).toHaveLength(1);
+  expect(data.watchlists).toHaveLength(2);
+  expect(data.watchlists[0]).not.toHaveProperty('accountSlot');
+  await page.getByText('Advanced · ranking and optional requests').click();
+  await page.getByLabel('Following sync').selectOption('false');
+  await page.getByLabel('Alert delivery').selectOption('important');
+  await page.getByText('Save settings').click();
+  await expect(page.getByText('Settings saved.')).toBeVisible();
+  await navigate('Overview');
+  await navigate('Settings');
+  await expect(page.getByLabel('Following sync')).toHaveValue('false');
+  await expect(page.getByLabel('Alert delivery')).toHaveValue('important');
+  await page.getByText('Clear unsaved history').click();
+  await expect(dialog.getByText('Delete unsaved posts')).toBeDisabled();
+  await dialog.getByLabel('Type CLEAR').fill('CLEAR');
+  await dialog.getByText('Delete unsaved posts').click();
+  await expect(page.getByText('Unsaved history cleared.')).toBeVisible();
+  await navigate('Post feed');
+  await page.getByRole('button',{name:'Saved',exact:true}).first().click();
+  await expect(cards).toHaveCount(1);
 });
 
 test('all six release pages fit a narrow screen and the mobile menu exposes its state',async({page})=>{

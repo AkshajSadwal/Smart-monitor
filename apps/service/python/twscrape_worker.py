@@ -152,7 +152,7 @@ def normalize_export(text, now):
     return [normalize_post(json.loads(line), now) for line in lines]
 
 
-def reserve_request(db, now, optional=False):
+def reserve_request(db, now, optional=False, category="other"):
     """Debit an attempt before sending it. Return the earliest retry time at the cap."""
     with closing(sqlite3.connect(db, timeout=2)) as connection, connection:
         connection.execute("BEGIN IMMEDIATE")
@@ -168,6 +168,14 @@ def reserve_request(db, now, optional=False):
             return hold
         if optional and (len(hourly) >= HOURLY_LIMIT - SEARCH_RESERVE or len(stamps) >= DAILY_LIMIT - SEARCH_RESERVE):
             return SEARCH_PRIORITY
+        # Companion diagnostics only. The shared rolling ledger remains authoritative.
+        key = "twscrape:operations"
+        row = connection.execute("SELECT value_json FROM settings WHERE key=?", (key,)).fetchone()
+        history = [item for item in (json.loads(row[0]) if row else []) if item[0] + DAY > now]
+        history.append([now, category])
+        connection.execute("INSERT INTO settings(key,value_json) VALUES (?,?) "
+                           "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                           (key, json.dumps(history[-DAILY_LIMIT:])))
         stamps.append(now)
         stamps.sort()
         connection.execute("INSERT INTO settings(key,value_json) VALUES (?,?) "
@@ -274,6 +282,8 @@ async def live_request(request):
 
     models._write_dump = reject_parse_error
 
+    attempts = set()
+
     class GuardedTransport(httpx.AsyncHTTPTransport):
         async def handle_async_request(self, outbound):
             nonlocal pages
@@ -293,7 +303,12 @@ async def live_request(request):
                 if search and pages >= 2:
                     stop(206)
                 now = int(time.time() * 1000)
-                hold = reserve_request(db, now, optional=operation in ("lookup", "following"))
+                fingerprint = hash(url.raw_path)
+                category = operation if "/graphql/" in url.path else "support"
+                if fingerprint in attempts:
+                    category = "retry"
+                attempts.add(fingerprint)
+                hold = reserve_request(db, now, optional=operation in ("lookup", "following"), category=category)
                 if hold is SEARCH_PRIORITY:
                     stop(204)
                 if hold:

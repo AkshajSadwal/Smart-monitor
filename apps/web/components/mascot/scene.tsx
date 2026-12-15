@@ -52,6 +52,7 @@ export default function RobotScene({ fallback, visible, still, mode, enteredAt, 
     let lastCue = settings.current.cue;
     let lowDetail = (navigator.hardwareConcurrency || 8) <= 4 || ((navigator as Navigator & {deviceMemory?:number}).deviceMemory || 8) <= 2;
     let lastDraw = 0, slowFrames = 0, samples = 0;
+    const idleDelay = 92;
     const setDetail = () => {
       mascot.fur.geometry.instanceCount = lowDetail ? LOW_FUR_COUNT : FULL_FUR_COUNT;
       canvas.dataset.furStrands = String(mascot.fur.geometry.instanceCount);
@@ -60,6 +61,7 @@ export default function RobotScene({ fallback, visible, still, mode, enteredAt, 
     let frame = 0;
     let nextDraw:ReturnType<typeof setTimeout>|undefined;
     let canDraw = false;
+    let restAt = 0;
     const draw = (now: number) => {
       frame = 0;
       const config = settings.current;
@@ -69,23 +71,31 @@ export default function RobotScene({ fallback, visible, still, mode, enteredAt, 
         controller.react(joined ? "GREETING" : "CURIOUS", now);
         lastCue = config.cue;
       }
-      const pose = controller.sample(config, now);
-      applyCharacterPose(mascot, pose, now, config.still);
+      // Settle on a still pose between interactions, never midway through a blink.
+      const still = config.still || now >= restAt || !document.hasFocus();
+      const pose = controller.sample(still ? {...config, still:true} : config, now);
+      applyCharacterPose(mascot, pose, now, still);
       canvas.style.opacity = String(pose.opacity);
       canvas.dataset.characterState = pose.state;
       // Assess sustained frame pressure once; never oscillate between quality levels.
       if (!lowDetail && lastDraw && now - lastDraw < 150 && samples < 120) {
-        samples++; if (now - lastDraw > (pose.state==='IDLE'?95:60)) slowFrames++;
+        samples++; if (now - lastDraw > (pose.state==='IDLE'?idleDelay+40:60)) slowFrames++;
         if (samples === 120 && slowFrames > 85) { lowDetail = true; setDetail(); renderer.setPixelRatio(1); }
       }
       lastDraw = now;
       renderer.render(scene, camera);
-      if (!config.still) nextDraw=setTimeout(()=>{frame=requestAnimationFrame(draw);},pose.state==='IDLE'?55:22);
+      if (!still) nextDraw=setTimeout(()=>{frame=requestAnimationFrame(draw);},pose.state==='IDLE'?idleDelay:22);
     };
     const refresh = () => {
+      restAt = performance.now() + 6000;
       clearTimeout(nextDraw);
       cancelAnimationFrame(frame);
       frame = requestAnimationFrame(draw);
+    };
+    const interact = () => {
+      if (settings.current.still || !canDraw) return;
+      if (performance.now() >= restAt) refresh();
+      else restAt = performance.now() + 6000;
     };
     const measure = () => {
       const { clientWidth: width, clientHeight: height } = target;
@@ -103,6 +113,10 @@ export default function RobotScene({ fallback, visible, still, mode, enteredAt, 
     resize.observe(target);
     canvas.addEventListener("webglcontextlost", loseContext);
     document.addEventListener("visibilitychange", refresh);
+    window.addEventListener("focus", refresh);
+    window.addEventListener("pointerdown", interact);
+    window.addEventListener("keydown", interact);
+    target.addEventListener("pointerenter", interact);
     controls.current = { refresh };
     measure();
 
@@ -113,6 +127,10 @@ export default function RobotScene({ fallback, visible, still, mode, enteredAt, 
       resize.disconnect();
       canvas.removeEventListener("webglcontextlost", loseContext);
       document.removeEventListener("visibilitychange", refresh);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("pointerdown", interact);
+      window.removeEventListener("keydown", interact);
+      target.removeEventListener("pointerenter", interact);
       const geometries = new Set<import("three").BufferGeometry>();
       const materials = new Set<import("three").Material>();
       scene.traverse((node) => { const item = node as import("three").Mesh;

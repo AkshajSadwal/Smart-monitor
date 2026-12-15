@@ -37,7 +37,7 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(reserve(self.db, 60), HOUR)
         with closing(sqlite3.connect(self.db)) as db, db:
             stamps = [hour * HOUR + attempt for hour in range(10) for attempt in range(60)]
-            db.execute("UPDATE settings SET value_json=?", (json.dumps(stamps),))
+            db.execute("UPDATE settings SET value_json=? WHERE key=?", (json.dumps(stamps), scope["REQUEST_KEY"]))
         self.assertEqual(reserve(self.db, 14 * HOUR), DAY)
         self.assertIsNone(reserve(self.db, DAY))
 
@@ -71,7 +71,7 @@ class PolicyTest(unittest.TestCase):
             async with tws_http.make_client(backend="httpx", headers={"authorization": "fixture"}) as client:
                 await asyncio.gather(*(client.get(f"https://abs.twimg.com/fixture-{i}.js") for i in range(2)))
                 for page in range(3):
-                    await client.get("https://x.com/i/api/graphql/fixture/SearchTimeline")
+                    await client.get(f"https://x.com/i/api/graphql/fixture/SearchTimeline?cursor={page}")
                     for index in range(20):
                         yield Post(page * 20 + index + 1)
 
@@ -81,6 +81,57 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(reply["status"], 200)
         self.assertEqual([p["id"] for p in reply["items"]], [str(i) for i in range(1, 41)])
         self.assertEqual(len(calls), 4)
+        with closing(sqlite3.connect(self.db)) as db:
+            log = db.execute("SELECT value_json FROM settings WHERE key='twscrape:operations'").fetchone()[0]
+            self.assertEqual([kind for _, kind in json.loads(log)], ["support", "support", "search", "search"])
+            self.assertNotIn("cursor", log)
+
+    def test_discovery_only_with_identical_guarded_transport(self):
+        """Same two support files per operation, two search pages and three stale items."""
+        async def upstream(_self, _request):
+            return httpx.Response(200, json={"data": {}})
+
+        async def issue(operation, count, support=True):
+            async with tws_http.make_client(backend="httpx") as client:
+                if support:
+                    for i in range(2):
+                        await client.get(f"https://abs.twimg.com/fixture-{i}.js")
+                for i in range(count):
+                    await client.get(f"https://x.com/i/api/graphql/fixture/{operation}?page={i}")
+
+        async def following(_api, _identity, limit):
+            await issue("following", 1)
+            return
+            yield
+
+        async def lookup(_api, post_id):
+            await issue(str(post_id), 1, post_id == 1)
+
+        async def search(_api, _query, limit):
+            await issue("search", 2)
+            return
+            yield
+
+        def cycle(optional):
+            with closing(sqlite3.connect(self.db)) as db:
+                def log():
+                    row = db.execute("SELECT value_json FROM settings WHERE key='twscrape:operations'").fetchone()
+                    return [op for _, op in json.loads(row[0])] if row else []
+                before = len(log())
+                requests = [self.request("search", query="engineering")]
+                if optional:
+                    requests.extend([self.request("following", accountId="123"), self.request("lookup", ids=["1", "2", "3"])])
+                for data in requests:
+                    self.assertEqual(asyncio.run(scope["live_request"](data))["status"], 200)
+                return log()[before:]
+
+        with patch.object(httpx.AsyncHTTPTransport, "handle_async_request", upstream), \
+             patch.object(twscrape.API, "following", following), patch.object(twscrape.API, "search", search), \
+             patch.object(twscrape.API, "tweet_details", lookup):
+            before, after = cycle(True), cycle(False)
+            self.assertEqual(before, ["support"] * 2 + ["search"] * 2 + ["support"] * 2 + ["following"]
+                             + ["support"] * 2 + ["lookup"] * 3)
+            self.assertEqual(after, ["support", "support", "search", "search"])
 
     def test_optional_work_preserves_two_search_requests_across_accounts(self):
         calls = []

@@ -17,9 +17,17 @@ Setup includes Node.js, Python and the required packages. Open Smart Monitor fro
 
 **Data Sources** also supports manually sharing an X post or importing selected JSON or JSONL records. The import dialog offers a sample file. Manual imports match watchlists locally and generate no alerts.
 
+## Reviewing vacancies
+
+With **Watchlists → Guided setup → Jobs and internships**, enter role alternatives and set your requirements. **Needs verification** contains possible matches. Open **View & verify** and check the employer’s official listing yourself. Pasting public listing text assists local extraction. Check the role, deadlines, location, eligibility and guaranteed monthly pay before confirming. Convert foreign pay using current rates yourself. Reviews expire after 24 hours or earlier if the deadline passes. A changed listing or watchlist may require a new review.
+
+**Saved** is a bookmark within the local retention window. Export settings, watchlists and saved IDs from **Settings → Privacy and data**. Keep the exported file private.
+
 ## Automatic X collection
 
 Automatic collection starts off. Enable it only if X has authorized automated reads using this integration. Signing in and acknowledging permission in the app do not grant that authorization. If authorized, open **Data Sources → Local X Account**, acknowledge permission, sign in and confirm your profile, then enable collection for the account. Smart Monitor stops or suspends collection when it encounters a restriction, verification challenge or rate limit. [X Automation Rules](https://help.x.com/en/rules-and-policies/x-automation)
+
+The app shares a rolling budget of 60 requests per hour and 600 per day across accounts. **Data sources → Advanced** shows recent usage. Following sync and engagement refresh default to off when every active watchlist uses vacancy checks. Change them independently under **Settings → Advanced**. Cached X previews can expire after 24 hours even when a watchlist accepts older posts.
 
 Search results depend on X availability and applicable request limits. When multiple accounts are configured, each collection cycle checks one account’s assigned watchlists. Ranking and duplicate detection are heuristic. The integration cannot retrieve previously liked posts. Long-term everyday usage testing is pending.
 
