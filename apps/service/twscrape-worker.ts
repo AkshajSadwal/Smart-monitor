@@ -18,6 +18,7 @@ const liveReply=z.strictObject({status:z.union([z.literal(200),z.literal(204),z.
   following:z.array(xId).max(100).optional(),items:z.array(workerPost).max(40).optional(),reason:workerFailureReason.optional()});
 export type LiveReply=z.infer<typeof liveReply>;
 
+export const searchTimeoutMs=35_000;
 export class TwscrapeWorker {
   private probe?:{expires:number;result:Promise<z.infer<typeof statusReply>>};
   private networkActive=false;
@@ -52,12 +53,23 @@ export class TwscrapeWorker {
     return new Promise((resolve,reject)=>{
       if(signal.aborted){release?.();reject(signal.reason);return;}
       const child=execFile(this.python,['-I','-B','-X','utf8',join(this.directory,'twscrape_worker.py')],{
-        signal,timeout:release?18_000:5000,windowsHide:true,maxBuffer:512*1024,
+        signal,timeout:release&&"operation" in request&&request.operation==="search"?searchTimeoutMs:release?18_000:5000,windowsHide:true,maxBuffer:512*1024,
       },(error,stdout)=>{
         // execFile can report an abort before the process closes its pipes.
         void closed.then(()=>{
           if(signal.aborted){reject(signal.reason);return;}
-          if(error){reject(new Error('Worker unavailable'));return;}
+          if(error){
+            if(release&&error.code==='ERR_CHILD_PROCESS_STDIO_MAXBUFFER'){
+              resolve({status:503,reason:'worker-output-limit'});
+              return;
+            }
+            if(release&&error.killed){
+              resolve({status:503,reason:'worker-timeout'});
+              return;
+            }
+            reject(new Error('Worker unavailable'));
+            return;
+          }
           try{
             const reply=envelope.parse(JSON.parse(stdout));
             if('error' in reply)throw new Error(reply.error);

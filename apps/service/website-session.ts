@@ -2,6 +2,7 @@ import {z} from 'zod';
 import {freshnessCutoff,isFresh,type Candidate,type Watchlist} from '../../packages/contracts/index';
 import {collectedPost,type Collector,type CommitPage} from '../../packages/collection-core/collector';
 import {abortable,readJson,resetTime} from '../../packages/collection-core/http';
+import {searchTimeoutMs} from './twscrape-worker';
 import {ApiError} from './api';
 import {hash,type Store} from './storage';
 import type {Vault} from './credential-store';
@@ -16,7 +17,7 @@ const followingSchema=z.strictObject({following:z.array(z.string().regex(/^\d{1,
 const hour=3_600_000;
 const day=24*hour;
 type SessionStatus='Connected'|'Collecting'|'Session expired'|'Reconnect required'|'Authentication required'|'Verification required'|'Rate limited'|'Restricted'|'Temporarily unavailable'|'Disconnected'|'Unsupported';
-type SessionState={status:SessionStatus;expiresAt?:number;handle?:string;retryAt?:number;failureReason?:CollectionReason};
+type SessionState={status:SessionStatus;expiresAt?:number;handle?:string;retryAt?:number;failureReason?:CollectionReason;lastSuccess?:number};
 const schedulable=['Connected','Collecting','Rate limited','Temporarily unavailable'];
 export type BindingRenewal={handle:string;accountId:string;save(verifiedGrant:string):Promise<void>};
 
@@ -52,7 +53,25 @@ export class WebsiteSession implements Collector {
     if(this.pendingChanges||!state.expiresAt||!schedulable.includes(state.status))return Infinity;
     return state.retryAt??0;
   }
-  get nextPollAt(){return this.driver?.minPollMs?this.store.value('twscrape:search-next',0):0;}
+  get nextPollAt(){
+    if(!this.driver?.minPollMs)return 0;
+    const next=this.store.value('twscrape:search-next',0);
+    // Estimate a whole poll from the last search worker, ignoring later setup-only failures.
+    const operations=this.store.value<[number,string][]>('twscrape:operations',[]);
+    const end=operations.findLastIndex(([,kind])=>kind==='search');
+    // Without a recent sample, still budget for a bootstrap page, a script and two search pages.
+    let cost=4;
+    if(end>=0&&operations[end][0]+day>this.clock()){
+      let start=end;
+      while(start>0&&operations[end][0]-operations[start-1][0]<=searchTimeoutMs&&
+        ['support','retry','search'].includes(operations[start-1][1]))start--;
+      cost=Math.max(cost,end-start+1);
+    }
+    // Scheduling hint only. The worker still enforces both rolling caps on every request.
+    const stamps=this.store.value<number[]>('twscrape:requests',[]);
+    const available=(limit:number,window:number)=>(stamps.at(Math.min(cost,limit)-1-limit)??-window)+window;
+    return Math.max(next,available(60,hour),available(600,day));
+  }
   private change<T>(work:()=>Promise<T>):Promise<T>{
     this.generation++;
     this.pendingChanges++;
@@ -183,7 +202,7 @@ export class WebsiteSession implements Collector {
     const settings=this.store.settings;
     const key=this.key('cursor:')+hash(JSON.stringify([settings.freshness,lists.map(list=>[list.id,list.revision])]));
     const cursor=this.store.value<string|null>(key,null);
-    const requestSignal=AbortSignal.any([signal,AbortSignal.timeout(20_000)]);
+    const requestSignal=AbortSignal.any([signal,AbortSignal.timeout(searchTimeoutMs+3000)]);
     try {
       const grant=await this.vault.get('website-grant');
       if(!current())return false;
@@ -227,7 +246,7 @@ export class WebsiteSession implements Collector {
         .map(post=>[post.canonicalId,{...post,...(this.isolated?{collectionAccount:this.slot}:{}),observedAt:Math.min(post.observedAt,now),observation:'website:'+post.observation}])).values()];
       this.store.db.transaction(()=>{
         commit(posts,false,key,page.next);
-        this.setState({...state,status:'Connected',retryAt:undefined,failureReason:undefined});
+        this.setState({...state,status:'Connected',lastSuccess:this.clock(),retryAt:undefined,failureReason:undefined});
       })();
       return true;
     } catch(error) {

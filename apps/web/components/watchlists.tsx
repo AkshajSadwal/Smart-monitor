@@ -3,6 +3,7 @@
 import {Copy,Pause,Play,Plus,Target,Trash2,X} from 'lucide-react';
 import {useState,type FormEvent} from 'react';
 import {defaultJobs,qualityProfiles,jobRequirements,type JobPreferences,defaultIntent,searchIntents,unknownMetrics,type LocalAccount,type Metrics,type Rule,type Settings,type Watchlist,type WatchlistPreview} from '../../../packages/contracts/index';
+import {internshipRoles,starterRule,templates} from '../../../packages/contracts/templates';
 import {suggestedRelatedTerms} from '../../../packages/contracts/related-terms';
 import {request} from './client';
 import {Modal,type Run} from './workspace';
@@ -21,14 +22,17 @@ function watchlistAccount(accounts:LocalAccount[],list:Watchlist){
   return index<0?'Choose an X account in Edit watchlist':accountLabel(accounts[index],index);
 }
 export function Watchlists({lists,accounts,settings,run,busy}:{lists:Watchlist[];accounts:LocalAccount[];settings:Settings;run:Run;busy:boolean}) {
+  const [library,setLibrary]=useState(false);
   const [guide,setGuide]=useState(false);
   const [editor,setEditor]=useState<{draft:Rule;guided?:boolean;list?:Watchlist}|null>(null),[remove,setRemove]=useState<Watchlist|null>(null);
   return <>
     <div className="actions section-actions">
-      <button className="button primary" onClick={()=>setGuide(true)}><Plus size={17}/> Guided setup</button>
+      <button className="button primary" onClick={()=>setLibrary(true)}><Plus size={17}/> Browse templates</button>
+      <button className="button" onClick={()=>setGuide(true)}><Plus size={17}/> Guided setup</button>
       <button className="button" onClick={()=>setEditor({draft:fresh()})}>New watchlist</button>
       <button className="button" onClick={()=>setEditor({draft:example()})}>Use SQLite example</button>
     </div>
+    {library&&<TemplateLibrary close={()=>setLibrary(false)} choose={draft=>{setEditor({draft,guided:true});setLibrary(false);}}/>}
     {guide&&<Guide settings={settings} close={()=>setGuide(false)} next={draft=>{setGuide(false);setEditor({draft,guided:true});}}/>}
     {!lists.length?<section className="panel empty"><Target size={30}/><h2>Watch your first topic</h2><p>Start with the SQLite example to try monitoring with simulated posts.</p></section>:
       <div className="list-grid">{lists.map(list=><section className="panel watch-card" key={list.id}>
@@ -53,6 +57,34 @@ export function Watchlists({lists,accounts,settings,run,busy}:{lists:Watchlist[]
 }
 
 const split=(value:string)=>[...new Set(value.split(',').map(v=>v.trim()).filter(Boolean))];
+function TemplateLibrary({close,choose}:{close:()=>void;choose:(rule:Rule)=>void}){
+  const [selected,setSelected]=useState(templates[0]);
+  const [roles,setRoles]=useState<string[]>([]);
+  const [custom,setCustom]=useState('');
+  const internships=selected.name==='Internships';
+  const choices=[...(internships?roles:[]),...split(custom)];
+  const valid=(selected.terms.length>0||choices.length>0)&&choices.length<=32&&choices.every(v=>v.length<=64);
+  return <Modal title="Watchlist templates" close={close}>
+    <div className="form-stack">
+      <label>Template<select value={selected.name} onChange={e=>{
+        setSelected(templates.find(t=>t.name===e.target.value)!);
+        setCustom('');
+      }}>{templates.map(t=><option key={t.name}>{t.name}</option>)}</select></label>
+      <p className="subtle">{selected.profile} · Last {selected.hours} hours · {defaultIntent(selected.profile)}</p>
+      {!!selected.terms.length&&<p>Search for {selected.terms.join(' · ')}. Exclude {selected.exclude.join(', ')}.</p>}
+      {internships&&<fieldset><legend>Preferred roles · leave empty for any internship</legend>
+        <div className="form-grid">{internshipRoles.map(role=><label key={role} className="check">
+          <input type="checkbox" checked={roles.includes(role)} onChange={e=>setRoles(e.target.checked?[...roles,role]:roles.filter(r=>r!==role))}/>{role}
+        </label>)}</div>
+      </fieldset>}
+      {(internships||!selected.terms.length)&&<label>{internships?'Other roles':'Topics'} (comma-separated)
+        <input value={custom} onChange={e=>setCustom(e.target.value)}/></label>}
+      {!valid&&<p className="warning">Choose 1–32 terms of up to 64 characters.</p>}
+      <p className="subtle">Edit requirements, test a sample and choose when to enable your watchlist.</p>
+      <button type="button" className="button primary" disabled={!valid} onClick={()=>choose(starterRule(selected,choices))}>Customize template</button>
+    </div>
+  </Modal>;
+}
 function Guide({settings,next,close}:{settings:Settings;next:(rule:Rule)=>void;close:()=>void}){
   const [topic,setTopic]=useState(settings.quality.profile),[input,setInput]=useState('');
   const jobs=topic==='Jobs and internships',terms=split(input);
@@ -78,14 +110,22 @@ function Requirements({value:j,change}:{value:JobPreferences;change:(next:JobPre
     <p className="subtle">Unclear details go to Needs verification. Alerts require your official listing check.</p>
     <div className="form-grid">
       <label>Employment<select value={j.employment} onChange={e=>change({...j,employment:e.target.value as JobPreferences['employment']})}>{['Any','Internship','Job'].map(mode=><option key={mode}>{mode}</option>)}</select></label>
-      <label>Work mode<select value={j.mode} onChange={e=>change({...j,mode:e.target.value as JobPreferences['mode']})}>{['Any','Remote','On-site'].map(mode=><option key={mode}>{mode}</option>)}</select></label>
+      <label>Work mode<select value={j.mode} onChange={e=>change({...j,mode:e.target.value as JobPreferences['mode'],city:e.target.value==='Remote'?undefined:j.city})}>{['Any','Remote','Hybrid','On-site'].map(mode=><option key={mode}>{mode}</option>)}</select></label>
       <label>Roles for ranking<input defaultValue={j.roles.join(', ')} placeholder="Comma-separated" onChange={e=>change({...j,roles:split(e.target.value)})}/></label>
       <label>Preferred skills<input defaultValue={j.skills.join(', ')} placeholder="Comma-separated" onChange={e=>change({...j,skills:split(e.target.value)})}/></label>
+      {j.mode!=='Remote'&&<label>Preferred city<input maxLength={64} value={j.city??''} onChange={e=>change({...j,city:e.target.value})}/></label>}
       <label>Country of residence<input maxLength={64} placeholder="No restriction" value={j.country} onChange={e=>change({...j,country:e.target.value})}/></label>
       <label>Currency<input required maxLength={3} pattern="[A-Za-z]{3}" value={j.currency} onChange={e=>change({...j,currency:e.target.value.toUpperCase()})}/></label>
-      <label>Minimum monthly base<input type="number" min={0} required value={j.minimum} onChange={e=>change({...j,minimum:+e.target.value})}/></label>
+      <label>Pay period<select value={j.period??'month'} onChange={e=>change({...j,period:e.target.value as JobPreferences['period'],minimum:0})}>
+        <option value="month">Monthly</option><option value="hour">Hourly</option><option value="year">Yearly</option><option value="total">Total internship</option>
+      </select></label>
+      <label>Minimum fixed pay (optional)<input type="number" min={0} max={100000000} placeholder="No minimum" value={j.minimum||''} onChange={e=>change({...j,minimum:+e.target.value})}/></label>
     </div>
-    {(['beginner','noDegree','noEnrollment'] as const).map((key,i)=><label key={key} className="check"><input type="checkbox" checked={j[key]} onChange={e=>change({...j,[key]:e.target.checked})}/>{['No prior professional experience required','No mandatory degree','No mandatory college enrolment'][i]}</label>)}
+    <label className="check"><input type="checkbox" checked={j.includeUnknown!==false} onChange={e=>change({...j,includeUnknown:e.target.checked})}/> Include undisclosed pay for review</label>
+    <label className="check"><input type="checkbox" checked={!!j.paidOnly||j.minimum>0} disabled={j.minimum>0} onChange={e=>change({...j,paidOnly:e.target.checked})}/> Require a confirmed positive base before approval</label>
+    <p className="subtle">Leave country blank for worldwide results. The country check concerns applicant residency. Unpaid and commission-only roles are screened out.</p>
+    {!j.beginner&&<label>Maximum required experience (years)<input type="number" min={0} max={50} placeholder="Any" value={j.maxExperience??''} onChange={e=>change({...j,maxExperience:e.target.value===''?undefined:+e.target.value})}/></label>}
+    {(['beginner','noDegree','noEnrollment'] as const).map((key,i)=><label key={key} className="check"><input type="checkbox" checked={j[key]} onChange={e=>change({...j,[key]:e.target.checked,...(key==='beginner'?{maxExperience:undefined}:{})})}/>{['No prior professional experience required','No mandatory degree','No mandatory college enrolment'][i]}</label>)}
   </fieldset>;
 }
 function Editor({guided,initial,existing,accounts,settings,close,done,run,busy}:{guided?:boolean;initial:Rule;existing?:Watchlist;accounts:LocalAccount[];settings:Settings;close:()=>void;done:()=>void;run:Run;busy:boolean}) {
@@ -101,7 +141,7 @@ function Editor({guided,initial,existing,accounts,settings,close,done,run,busy}:
     customIntentTerms:draft.intent==='Custom'?clean(cues):undefined,
     terms:draft.terms.map((term,index)=>({...term,relatedTerms:term.kind==='related'&&clean(aliases[index]).length?clean(aliases[index]):undefined})),
   };
-  const samplePayload={rule:payload,sample:{text:sample,handle:sampleAuthor||null,language:sampleLanguage||null,
+  const samplePayload={rule:{...payload,enabled:true},sample:{text:sample,handle:sampleAuthor||null,language:sampleLanguage||null,
     ageMinutes:age===''?undefined:Number(age),metrics}};
   const previewKey=JSON.stringify(samplePayload);
   const result=evaluated?.key===previewKey?evaluated.result:null;
@@ -178,7 +218,7 @@ function Editor({guided,initial,existing,accounts,settings,close,done,run,busy}:
         <label>Standard threshold<input type="number" min={0} max={100} value={draft.standard} onChange={e=>set('standard',Number(e.target.value))}/></label>
         <label>Immediate threshold<input type="number" min={0} max={100} value={draft.immediate} onChange={e=>set('immediate',Number(e.target.value))}/></label>
         <label>Cooldown (seconds)<input type="number" min={0} max={86400} value={draft.cooldownSeconds} onChange={e=>set('cooldownSeconds',Number(e.target.value))}/></label>
-        <label className="check"><input type="checkbox" checked={draft.enabled} onChange={e=>set('enabled',e.target.checked)}/> Watchlist enabled</label></div>
+        </div>
       <details className="explain" open={!!draft.freshness||!!draft.quality||undefined}><summary>Freshness, quality, and alert limits</summary>
         <label className="check"><input type="checkbox" checked={!!draft.freshness} onChange={e=>set('freshness',e.target.checked?settings.freshness:undefined)}/> Override the global post age</label>
         {draft.freshness&&!guided&&!draft.jobs&&<FreshnessFields value={draft.freshness} change={value=>set('freshness',value)}/>}
@@ -192,6 +232,9 @@ function Editor({guided,initial,existing,accounts,settings,close,done,run,busy}:
         </div>
       </details>
       </details>
+      {draft.jobs&&<p className="subtle" aria-live="polite">{jobRequirements(draft.jobs)||'Any eligible vacancy'}</p>}
+      <label className="check"><input type="checkbox" checked={draft.enabled} onChange={e=>set('enabled',e.target.checked)}/> Watchlist enabled</label>
+      {!draft.enabled&&<p className="subtle">Saved paused. The sample shows how this rule evaluates when enabled.</p>}
       <fieldset><legend>Preview a sample</legend><label>Sample text<textarea value={sample} onChange={e=>setSample(e.target.value)} maxLength={5000}/></label>
         <label>Sample author<input value={sampleAuthor} onChange={e=>setSampleAuthor(e.target.value)} maxLength={30}/></label>
         <details className="explain"><summary>Sample age, language, and engagement</summary>

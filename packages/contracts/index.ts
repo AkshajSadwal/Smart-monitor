@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const normalize = (text: string) => text.normalize('NFKC').toLowerCase().replace(/\s+/gu, ' ').trim();
+export const normalize = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[\u200b\u00ad\ufeff]/gu,'').replace(/\s+/gu, ' ').trim();
 export const handle = z.string().trim().regex(/^@?[\p{L}\p{N}_]{1,30}$/u).transform(v => normalize(v).replace(/^@/, ''));
 const counter = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const threshold = z.number().int().min(0).max(100);
@@ -52,15 +52,17 @@ export const term = z.strictObject({
 const phrases=z.array(z.string().trim().min(1).max(64)).max(32);
 export const jobSchema=z.strictObject({
   roles:phrases,skills:phrases,employment:z.enum(['Any','Internship','Job']),
-  mode:z.enum(['Any','Remote','On-site']),country:z.string().trim().max(64),
+  mode:z.enum(['Any','Remote','On-site','Hybrid']),country:z.string().trim().max(64),
   currency:z.string().trim().toUpperCase().regex(/^[A-Z]{3}$/),minimum:counter.max(100_000_000),
+  period:z.enum(['month','hour','year','total']).optional(),includeUnknown:z.boolean().optional(),paidOnly:z.boolean().optional(),
+  city:z.string().trim().max(64).optional(),maxExperience:z.number().int().min(0).max(50).optional(),
   beginner:z.boolean(),noDegree:z.boolean(),noEnrollment:z.boolean()
 });
 export type JobPreferences=z.infer<typeof jobSchema>;
 export const defaultJobs:JobPreferences={roles:[],skills:[],employment:'Any',mode:'Any',country:'',currency:'USD',minimum:0,beginner:false,noDegree:false,noEnrollment:false};
 export function jobRequirements(j:JobPreferences){
   return [j.employment==='Any'?null:j.employment,j.roles.join(' / '),j.mode==='Any'?null:j.mode,j.country&&('Eligible in '+j.country),
-    j.minimum?j.currency+' '+j.minimum+'/month guaranteed':null,j.beginner?'No experience required':null,
+    j.minimum?j.currency+' '+j.minimum+'/'+(j.period??'month')+' fixed':j.paidOnly?'Paid only':null,j.city,j.includeUnknown===false?'Published pay required':null,j.maxExperience!==undefined?'Up to '+j.maxExperience+' years required':null,j.beginner?'No experience required':null,
     j.noDegree?'No degree required':null,j.noEnrollment?'No enrolment required':null].filter(Boolean).join(' · ');
 }
 export const watchlist = z.strictObject({
@@ -241,4 +243,4 @@ export type SourceInfo = {
 export type RequestUsage = {
   hour:{used:number;limit:number};day:{used:number;limit:number};heldUntil:number|null;operations?:Record<string,number>;
 };
-export type LocalAccount = {id:string;enabled:boolean;browser:BrowserAccount;collection:string;available:boolean};
+export type LocalAccount = {id:string;enabled:boolean;browser:BrowserAccount;collection:string;available:boolean;issue?:string;retryAt?:number;authorized?:boolean;lastSuccess?:number};

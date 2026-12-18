@@ -184,11 +184,24 @@ def reserve_request(db, now, optional=False, category="other"):
         return None
 
 
-def remember_hold(db, until):
+def remember_hold(db, until, reason=None):
     with closing(sqlite3.connect(db, timeout=2)) as connection, connection:
         connection.execute("INSERT INTO settings(key,value_json) VALUES (?,?) "
                            "ON CONFLICT(key) DO UPDATE SET value_json=CAST(max(CAST(settings.value_json AS INTEGER), "
                            "CAST(excluded.value_json AS INTEGER)) AS TEXT)", (HOLD_KEY, str(until)))
+        if reason:
+            connection.execute("INSERT INTO settings(key,value_json) VALUES (?,?) "
+                               "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json "
+                               "WHERE CAST(json_extract(settings.value_json,'$[0]') AS INTEGER)<=?",
+                               ("twscrape:hold-source", json.dumps([until, reason]), until))
+
+
+def hold_reason(db, until):
+    with closing(sqlite3.connect(db, timeout=2)) as connection:
+        row = connection.execute("SELECT value_json FROM settings WHERE key='twscrape:hold-source'").fetchone()
+        if row and json.loads(row[0]) == [until, "upstream-rate-limited"]:
+            return "upstream-rate-limited"
+        return "capacity-exhausted"
 
 
 def response_block(status, headers, now):
@@ -273,7 +286,7 @@ async def live_request(request):
         if reason:
             blocked["reason"] = reason
         if status == 429 and retry:
-            remember_hold(db, retry)
+            remember_hold(db, retry, reason)
         raise Stop()
 
     # The pinned parser otherwise writes raw account responses into a shared temp directory.
@@ -312,7 +325,7 @@ async def live_request(request):
                 if hold is SEARCH_PRIORITY:
                     stop(204)
                 if hold:
-                    stop(429, hold, "request-limited")
+                    stop(429, hold, hold_reason(db, hold))
                 pages += int(search)
                 try:
                     outbound.headers["accept-encoding"] = "gzip, deflate"
@@ -324,7 +337,7 @@ async def live_request(request):
                             if static and status == 401:
                                 stop(403, reason="upstream-restricted")
                             reason = {401: "upstream-auth-rejected", 403: "upstream-restricted",
-                                      428: "upstream-verification", 429: "request-limited"}[status]
+                                      428: "upstream-verification", 429: "upstream-rate-limited"}[status]
                             stop(status, retry, reason)
                         if 300 <= response.status_code < 400 and not static:
                             stop(403, reason="upstream-restricted")
@@ -355,7 +368,7 @@ async def live_request(request):
                             if codes & {64, 63, 326}:
                                 stop(403, reason="upstream-restricted")
                             if 88 in codes:
-                                stop(429, now + 15 * 60_000, "request-limited")
+                                stop(429, now + 15 * 60_000, "upstream-rate-limited")
                         return buffered
                     finally:
                         await response.aclose()
@@ -380,7 +393,7 @@ async def live_request(request):
             pass
 
         async def lock_until(self, username, queue, reset_at, req_count=0):
-            stop(429, reset_at * 1000, "request-limited")
+            stop(429, reset_at * 1000, "upstream-rate-limited")
 
         async def mark_inactive(self, _username, message):
             account.active = False

@@ -475,7 +475,7 @@ export function createApi(monitor:Monitor,options:{
       decision:z.enum(['verified','office','country','closed','pay','experience','education']),
       listId:z.uuid().optional(),revision:z.number().int().positive().optional(),
       employer:z.string().trim().max(100).optional(),role:z.string().trim().max(100).optional(),
-      monthly:z.number().int().positive().max(100_000_000).optional(),deadline:z.number().int().positive().max(8640000000000000).optional()
+      fixedBase:z.number().positive().max(100_000_000).optional(),monthly:z.number().positive().max(100_000_000).optional(),deadline:z.number().int().positive().max(8640000000000000).optional()
     })]).parse(req.body);
     if('clear' in input)monitor.reviewListing(id,null);
     else{
@@ -487,13 +487,13 @@ export function createApi(monitor:Monitor,options:{
       const match=store.matches(namespace,id).find(m=>m.listId===list?.id);
       if(!list?.jobs||!match?.eligibility||list.revision!==match.revision||input.revision!==undefined&&input.revision!==list.revision)
         throw new ApiError(409,'CHANGED','Reload and choose the current watchlist.');
-      if(input.decision==='verified'&&(row.verified_at!==null&&row.verified_at<now-86_400_000||(input.monthly??0)<list.jobs.minimum||input.deadline!==undefined&&input.deadline<=now||
+      if(input.decision==='verified'&&(row.verified_at!==null&&row.verified_at<now-86_400_000||((list.jobs.period&&list.jobs.period!=='month'?input.fixedBase:input.monthly)??0)<Math.max(list.jobs.minimum,list.jobs.paidOnly?1:0)||input.deadline!==undefined&&input.deadline<=now||
         !row.created_at||row.created_at>now+60_000||!isFresh(row.created_at,list.freshness??store.settings.freshness,now)||
         match.eligibility.state==='REJECTED'||match.quality?.filtered||match.eligibility.multiple&&!input.role||
         match.eligibility.validUntil!==undefined&&match.eligibility.state!=='VERIFIED'&&match.eligibility.validUntil<=now))
-        throw new ApiError(400,'INELIGIBLE','Check the role, publication age, deadline, eligibility and guaranteed monthly pay.');
+        throw new ApiError(400,'INELIGIBLE','Check the role, publication age, deadline, eligibility and fixed pay for the selected period.');
       monitor.reviewListing(id,{decision:input.decision,checkedAt:now,hash:hash(normalize(row.text)),source,
-        listId:list.id,revision:list.revision,role:input.role,employer:input.employer,monthly:input.monthly,deadline:input.deadline});
+        listId:list.id,revision:list.revision,role:input.role,employer:input.employer,monthly:input.monthly,fixedBase:input.fixedBase,deadline:input.deadline});
     }
     return {saved:true};
   });

@@ -50,7 +50,11 @@ export class LocalAccounts implements Collector {
   }
   get accounts():LocalAccount[]{
     return this.store.localAccounts.map(({id,enabled})=>{
-      return {id,enabled:!!enabled,browser:this.browserState(id),collection:this.collectionState(id).status,available:!!this.desktop};
+      const state=this.collectionState(id);
+      const authorized=!!state.expiresAt&&state.expiresAt>this.clock()&&
+        ['Connected','Collecting','Temporarily unavailable','Rate limited'].includes(state.status);
+      return {id,enabled:!!enabled,browser:this.browserState(id),collection:state.status,available:!!this.desktop,
+        authorized,issue:state.failureReason,lastSuccess:state.lastSuccess,retryAt:state.retryAt};
     });
   }
   add(now:number){

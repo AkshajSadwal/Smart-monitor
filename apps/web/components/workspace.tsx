@@ -1,6 +1,7 @@
 'use client';
 
 import Link from 'next/link';
+import {diverseHighlights} from '../../../packages/contracts/highlights';
 import {Activity,ArrowRight,Bell,Bookmark,ChevronRight,CircleAlert,Database,ExternalLink,LayoutGrid,ListFilter,Menu,Pause,Play,Plus,Radar,Settings2,Signal,Target,X,Zap} from 'lucide-react';
 import {useCallback,useEffect,useId,useRef,useState,type ReactNode} from 'react';
 import {collectorLabel,type Alert,type CollectorId,type HistoryCollectorId,type Overview,type Post,type Settings,type Source,type SourceInfo,type Watchlist} from '../../../packages/contracts/index';
@@ -137,8 +138,8 @@ function Dashboard({base,updates,open,celebrate,run,busy}:{run:Run;busy:boolean;
   const usage=base.sources.find(source=>source.id===status.source)?.requestUsage;
   useEffect(()=>{
     let active=true;
-    void Promise.all([request<PageData<Post>>(`/posts?collector=${status.source}&sort=score&limit=6`),request<PageData<Alert>>(`/notifications?collector=${status.source}&limit=3`)])
-      .then(([p,n])=>{if(active){setPosts(p.items);setRecent(n.items);setFailure('');}})
+    void Promise.all([request<PageData<Post>>(`/posts?collector=${status.source}&sort=score&limit=18`),request<PageData<Alert>>(`/notifications?collector=${status.source}&limit=3`)])
+      .then(([p,n])=>{if(active){setPosts(diverseHighlights(p.items));setRecent(n.items);setFailure('');}})
       .catch(error=>{if(active)setFailure(error.message);});
     return ()=>{active=false;};
   },[status.source,updates]);
@@ -206,6 +207,12 @@ function PostRow({post,open,restore,run,busy}:{post:Post;run:Run;busy:boolean;op
       <span className="post-copy">{post.text??(post.preview==='stale'?'Cached X preview expired':'Post text unavailable')}</span>
       {!!media.length&&<span className="post-meta">{media.join(' · ')}</span>}
       {!!metrics.length&&<span className="post-counters">{metrics.map(([key,value])=><span key={key}><strong>{value?.toLocaleString()}</strong> {key}</span>)}</span>}
+      {match&&!post.filteredReason&&<span className="subtle">{[
+        match.signals.some(s=>s.key==='favorite'&&s.value===1)&&'Favorite author',
+        match.signals.some(s=>s.key==='feedback'&&s.value>.5)&&'Your positive feedback',
+        match.quality?.signals.some(s=>s.name==='Content usefulness'&&s.value>=80)&&'Useful detail',
+        match.matched.length>1&&'Multiple matching terms'
+      ].filter(Boolean).slice(0,2).join(' · ')}</span>}
       {post.filteredReason&&<span className="warning">{post.filteredReason}</span>}
       {post.collector&&post.collector!=='mock'&&<span className="subtle">{collectorLabel[post.collector]}</span>}
       <span className="post-reason">{match ? <><Target size={14}/> {match.listName}{post.matches.length>1?' +' + (post.matches.length-1):''} · {match.matched.join(', ')}</>:post.preview==='unresolved'?'Awaiting authorized content for matching':'No active match'}</span>

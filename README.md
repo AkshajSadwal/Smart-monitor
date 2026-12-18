@@ -6,7 +6,7 @@ Smart Monitor is a local-first desktop app for tracking topics on X. It ranks ma
 
 The Windows Preview targets **Windows x64**. On the [GitHub Releases page](https://github.com/AkshajSadwal/Smart-monitor/releases), download the setup executable and its SHA-256 file when they are available. Compare the published digest with `Get-FileHash -Algorithm SHA256 <installer-path>` in PowerShell before running setup. Check the release notes for the installer’s signing status.
 
-Setup includes Node.js, Python and the required packages. Open Smart Monitor from the Start menu or desktop shortcut. Other platforms may build from source, but this preview supplies and verifies only the Windows x64 distribution.
+Setup includes Node.js, Python and the required packages. Open Smart Monitor from the Start menu or desktop shortcut. Linux and macOS packages support simulated data and local imports. The bundled collection runtime is Windows x64 only.
 
 ## Getting started
 
@@ -17,15 +17,23 @@ Setup includes Node.js, Python and the required packages. Open Smart Monitor fro
 
 **Data Sources** also supports manually sharing an X post or importing selected JSON or JSONL records. The import dialog offers a sample file. Manual imports match watchlists locally and generate no alerts.
 
+## Watchlist templates and recommendations
+
+Use **Watchlists → Browse templates** to choose a topic. Each draft starts paused. Review the starter terms, exclusions, date window and intent, then try **Test watchlist**. Advanced controls include matching rules, quality levels and alert limits. Saving a template creates a separate watchlist.
+
+The dashboard balances close scores across authors and topics. The feed retains score and date sorting. Words in web addresses alone do not count as topic evidence. Release and news intent give engagement slightly more influence than technical tutorials or hiring. A mismatch keeps a post silent even when it goes viral. Three or more saved or rated posts can influence future recommendations from that author. Remove individual ratings or set the feedback weight to zero in Settings.
+
 ## Reviewing vacancies
 
-With **Watchlists → Guided setup → Jobs and internships**, enter role alternatives and set your requirements. **Needs verification** contains possible matches. Open **View & verify** and check the employer’s official listing yourself. Pasting public listing text assists local extraction. Check the role, deadlines, location, eligibility and guaranteed monthly pay before confirming. Convert foreign pay using current rates yourself. Reviews expire after 24 hours or earlier if the deadline passes. A changed listing or watchlist may require a new review.
+Choose **Browse templates → Internships**, select preferred roles or leave them empty, then customize work mode, applicant country, pay period, minimum, experience and education. Use **Guided setup** to enter your own topics. Paid fellowships can appear in the internships view. Vacancy checks exclude explicitly unpaid roles, commission-only offers and recruitment fees. Leave the minimum blank to apply no numeric threshold. Unknown pay can be included for review. The preferred city is a review cue. **Needs verification** contains possible matches. Open **View & verify** and check the employer’s official listing yourself. Pasting public listing text assists local extraction. Check the role, deadlines, location, eligibility and fixed pay for the selected period before confirming. Convert foreign pay using current rates yourself. Reviews expire after 24 hours or earlier if the deadline passes. A changed listing or watchlist may require a new review.
 
 **Saved** is a bookmark within the local retention window. Export settings, watchlists and saved IDs from **Settings → Privacy and data**. Keep the exported file private.
 
 ## Automatic X collection
 
 Automatic collection starts off. Enable it only if X has authorized automated reads using this integration. Signing in and acknowledging permission in the app do not grant that authorization. If authorized, open **Data Sources → Local X Account**, acknowledge permission, sign in and confirm your profile, then enable collection for the account. Smart Monitor stops or suspends collection when it encounters a restriction, verification challenge or rate limit. [X Automation Rules](https://help.x.com/en/rules-and-policies/x-automation)
+
+Browser confirmation, the local collection grant and the last successful search are shown separately. A valid grant can coexist with a worker failure. Older errors lack detailed cause codes. Schedule estimates use the most recent search batch, with a four-request fallback when history is missing. Actual setup cost varies. Each outgoing attempt still counts, and a failure can consume part of the budget.
 
 The app shares a rolling budget of 60 requests per hour and 600 per day across accounts. **Data sources → Advanced** shows recent usage. Following sync and engagement refresh default to off when every active watchlist uses vacancy checks. Change them independently under **Settings → Advanced**. Cached X previews can expire after 24 hours even when a watchlist accepts older posts.
 

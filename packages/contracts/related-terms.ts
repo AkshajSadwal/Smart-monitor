@@ -15,6 +15,11 @@ const forms=[
   ['library','libraries'],
   ['tutorial','tutorials','walkthrough','walkthroughs'],
   ['launch','launches','launched','rollout','rollouts'],
+  ['open source','open-source','oss'],
+  ['machine learning','ml'],
+  ['artificial intelligence','ai'],
+  ['developer tools','developer tooling','devtools'],
+  ['full stack','full-stack','fullstack'],
   ['preprint','preprints','working paper','working papers'],
 ];
 const regularEnding=/^([a-z]*(?:tion|ment|ship|tool|guide|test|bug|log|job|opening|eer|report|model|paper))(s)?$/;

@@ -95,6 +95,78 @@ test('twscrape binds the confirmed account, ingests search, and schedules follow
   }finally{await monitor.stop();store.close();}
 });
 
+test('a poll waits for setup and search capacity across both rolling windows without spending requests',async()=>{
+  const store=new Store(':memory:'),{vault}=credentials();
+  const minute=60_000,day=1440*minute;
+  let now=initial,calls=0;
+  const session=new WebsiteSession(store,vault,{
+    authorizationReference:'fixture',minPollMs:120_000,
+    authorizeInteractively:async()=>({handle:'fixture',opaqueGrant:'fixture',expiresAt:now+day}),
+    search:async()=>{calls++;return response({items:[],next:null});},
+  },()=>now);
+  try{
+    await session.connect(signal);
+    const batch=Array.from({length:39},(_,i)=>initial-45*minute+i*400);
+    store.set('twscrape:requests',batch);
+    assert.equal(session.nextPollAt,0);
+    const ops=batch.map((t,i)=>[t,i<36?'support':i===36?'retry':'search']);
+    store.set('twscrape:operations',ops);
+    assert.equal(session.nextPollAt,batch[17]+60*minute);
+    assert.equal(await session.collect([],now,signal,()=>assert.fail()),false);
+    assert.equal(calls,0);
+    assert.deepEqual(store.value('twscrape:requests',[]),batch);
+    // A later failed setup must not replace the cost estimate. Daily capacity returns last.
+    const failed=Array.from({length:21},(_,i)=>initial-10*minute+i*100);
+    const earlier=Array.from({length:540},(_,i)=>initial-day+20*minute+i*120_000);
+    store.set('twscrape:operations',[...ops,...failed.map(t=>[t,'support'])]);
+    store.set('twscrape:requests',[...earlier,...batch,...failed]);
+    assert.equal(session.nextPollAt,earlier[38]+day);
+    now=session.nextPollAt;
+    store.set('twscrape:hold',now+minute);
+    assert.equal(await session.collect([],now,signal,()=>assert.fail()),false);
+    assert.equal(calls,0);
+    now+=minute;
+    assert.equal(await session.collect([],now,signal,()=>{}),true);
+    assert.equal(calls,1);
+    assert.equal(store.value('twscrape:hold',0),now);
+  }finally{store.close();}
+});
+
+test('without search history a full ledger defers the worker and failures wait for the next interval',async()=>{
+  const store=new Store(':memory:'),{vault}=credentials();
+  const hour=3600_000,interval=2700_000;
+  let now=initial,calls=0;
+  const session=new WebsiteSession(store,vault,{
+    authorizationReference:'fixture',minPollMs:120_000,
+    authorizeInteractively:async()=>({handle:'fixture',opaqueGrant:'fixture',expiresAt:now+24*hour}),
+    search:async()=>{calls++;return new Response(null,{status:503});},
+  },()=>now,'default',true);
+  const monitor=new Monitor(store,()=>now,async()=>'submitted',undefined,session);
+  try{
+    store.saveList(watchlist.parse({name:'SQLite',terms:[{kind:'word',text:'SQLite',direction:'include'}]}),now);
+    store.set('preferences',{...store.settings,intervalSeconds:2700});
+    await session.connect(signal);
+    store.run('UPDATE data_sources SET active=0 WHERE active=1');
+    store.run("UPDATE data_sources SET active=1 WHERE id='session'");
+    monitor.pause(false);
+    const stamps=Array.from({length:60},(_,i)=>initial-interval+i*100);
+    store.set('twscrape:requests',stamps);
+    assert.equal(monitor.status.nextDue,stamps[3]+hour);
+    await monitor.tick();
+    now=stamps[2]+hour;
+    await monitor.tick();
+    assert.equal(calls,0);
+    now=stamps[3]+hour;
+    await monitor.tick();
+    assert.equal(calls,1);
+    assert.equal(monitor.status.nextDue,now+interval);
+    now+=interval-1;
+    await monitor.tick();
+    assert.equal(calls,1);
+    assert.deepEqual(store.value('twscrape:requests',[]),stamps);
+  }finally{await monitor.stop();store.close();}
+});
+
 test('saved slots resume independently after restart and only a rejected grant expires',async()=>{
   const directory=mkdtempSync(join(tmpdir(),'x-monitor-accounts-'));
   const path=join(directory,'monitor.sqlite');

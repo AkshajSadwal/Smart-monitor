@@ -3,7 +3,7 @@
 import {Database,Radio} from 'lucide-react';
 import Link from 'next/link';
 import {useEffect,useState,type FormEvent} from 'react';
-import {collectorLabel,DEFAULT_POLL_SECONDS,X_MIN_POLL_SECONDS,type BrowserAction,type CollectionCoverage,type LocalAccount,type MonitorStatus,type RequestUsage,type Settings,type Source,type SourceInfo} from '../../../packages/contracts/index';
+import {defaultWeights,collectorLabel,DEFAULT_POLL_SECONDS,X_MIN_POLL_SECONDS,type BrowserAction,type CollectionCoverage,type LocalAccount,type MonitorStatus,type RequestUsage,type Settings,type Source,type SourceInfo} from '../../../packages/contracts/index';
 import {label,monitoringLabel,nextCollection,request,statusTone,timestamp} from './client';
 import {Mascot} from './mascot/mascot';
 import {Modal,type ProfileSettings,type Run} from './workspace';
@@ -115,6 +115,23 @@ function AccountManager({accounts,busy,run}:{accounts:LocalAccount[];busy:boolea
   </section>;
 }
 
+function collectionDescription(account:LocalAccount){
+  if(!account.enabled)return 'Disabled';
+  if(account.collection==='Unsupported')return 'Live collection unavailable';
+  if(account.collection==='Rate limited'){
+    if(account.issue==='capacity-exhausted')return 'Waiting for request capacity';
+    if(account.issue==='upstream-rate-limited')return 'Upstream rate limit';
+    return 'Rate limited';
+  }
+  if(account.collection==='Temporarily unavailable'){
+    if(account.issue==='worker-timeout'||account.issue==='collection-timeout')return 'Worker timed out';
+    if(account.issue==='worker-output-limit')return 'Worker response too large';
+    if(account.issue==='upstream-network-failure')return 'Network unavailable';
+    if(account.issue?.startsWith('worker-'))return 'Temporary worker failure';
+  }
+  if(account.collection==='Connected')return account.lastSuccess?'Last search succeeded':'Awaiting first successful search';
+  return account.collection;
+}
 function AccountCard({account,index,busy,run,remove}:{account:LocalAccount;index:number;busy:boolean;run:Run;remove:()=>void}){
   const [remember,setRemember]=useState(false);
   const browser=account.browser,path='/accounts/'+account.id;
@@ -125,9 +142,12 @@ function AccountCard({account,index,busy,run,remove}:{account:LocalAccount;index
     <dl className="fields">
       <div><dt>Browser sign-in</dt><dd>{browser.status==='Connected'?'Confirmed by you':browser.status}</dd></div>
       <div><dt>Collection health</dt><dd><span className={`status-pill${statusTone(account.enabled?account.collection:'Disabled')}`}>
-        <span className="dot"/>{!account.enabled?'Disabled':account.collection==='Unsupported'?'Live collection unavailable':account.collection}
+        <span className="dot"/>{collectionDescription(account)}
       </span></dd></div>
+      <div><dt>Local collection grant</dt><dd>{account.authorized?'Authorized locally':'Unavailable'}</dd></div>
+      {account.lastSuccess&&<div><dt>Last successful search</dt><dd>{new Date(account.lastSuccess).toLocaleString()}</dd></div>}
     </dl>
+    {account.enabled&&account.collection==='Temporarily unavailable'&&<p className="warning">Check your network and worker status. The next scheduled check can retry with the existing grant.</p>}
     {browser.status==='Profile confirmation required'&&<p>Open <strong>Profile</strong> in the X window. Confirm when you see <strong>Edit profile</strong>.</p>}
     {browser.status==='Verification required'&&<p className="warning">Complete verification directly in the X window.</p>}
     {browser.status==='Connected'&&account.collection==='Reconnect required'&&<p className="warning">Reconnect collection using your saved X sign-in.</p>}
@@ -295,7 +315,9 @@ export function SettingsPage({settings,run,busy,localX}:{settings:ProfileSetting
         <div className="form-grid">{(['followingSync','engagementRefresh'] as const).map(key=><label key={key}>{key==='followingSync'?'Following sync':'Engagement refresh'}<select value={String(draft[key]??'auto')} onChange={e=>set(key,e.target.value==='auto'?null:e.target.value==='true')}>
           <option value="auto">Automatic</option><option value="true">On</option><option value="false">Off</option>
         </select></label>)}</div>
-        <h3>Relevance weights</h3><div className="form-grid">{Object.entries(draft.weights).map(([key,value])=><label key={key}>{label(key)}<input type="number" min={key==='term'?1:0} max={100} value={value} onChange={e=>set('weights',{...draft.weights,[key]:+e.target.value})}/></label>)}</div>
+        <h3>Relevance weights</h3>
+        <p className="subtle">Saved and rated posts influence the same author after three ratings. Set Feedback to zero to turn off that signal.</p>
+        <button type="button" className="button" onClick={()=>set('weights',{...defaultWeights})}>Reset weights to defaults</button><div className="form-grid">{Object.entries(draft.weights).map(([key,value])=><label key={key}>{label(key)}<input type="number" min={key==='term'?1:0} max={100} value={value} onChange={e=>set('weights',{...draft.weights,[key]:+e.target.value})}/></label>)}</div>
       </div></details>
       <section className="panel form-stack"><h2>Privacy and data</h2><div className="form-grid">
         <label>Retention (days)<input type="number" min={1} max={90} value={draft.retentionDays} onChange={e=>set('retentionDays',+e.target.value)}/></label>

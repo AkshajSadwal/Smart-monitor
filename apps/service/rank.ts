@@ -17,7 +17,7 @@ export function freshnessFilter(post:Candidate,rule:Rule,settings:Settings,now:n
 
 type Evaluation=Pick<WatchlistPreview,'keywords'|'intent'|'result'|'reason'>&{unresolved:boolean;requiredFilter?:string};
 export function scorePost(post:Candidate, rule:Rule, settings:Settings, factors:Factors = {}):Evaluation {
-  const text = normalize(post.text);
+  const text = normalize(post.text).replace(/https?:\/\/\S+/gu,' ');
   const included = rule.terms.filter(t => t.direction === 'include');
   const find=(term:Rule['terms'][number])=>termAlternatives(term).find(alternative=>containsTerm(text,alternative.value));
   const hits=included.flatMap(term=>{
@@ -51,7 +51,8 @@ export function scorePost(post:Candidate, rule:Rule, settings:Settings, factors:
   if (rule.minEngagement > engagement) {
     return reject(incomplete?'Minimum engagement cannot be confirmed':'Below minimum engagement',incomplete||engagement>=rule.minEngagement/2);
   }
-  const relevance = .4 + .4 * matched.length / included.length
+  const coverage=rule.mode==='ANY'&&included.length>1?Math.min(1,.75+(matched.length-1)*.125):matched.length/included.length;
+  const relevance = .4 + .4 * coverage
     + (matched.some(t => t.kind === 'phrase') ? .1 : 0)
     + (matched.some(t => t.important || settings.importantTerms.some(x => normalize(x) === termKey(t))) ? .1 : 0);
   const popularity = (Object.keys(references) as (keyof typeof references)[]).flatMap(key => {
@@ -91,7 +92,8 @@ export function scorePost(post:Candidate, rule:Rule, settings:Settings, factors:
   const quality=factors.quality?.(intent);
   const signals:Score['signals'] = [];
   const unavailable:Signal[] = [];
-  const engagementWeight=(purposeful ? .16 : quality ? .55 : 1)*(quality?.engagementFactor??1);
+  const news=intent.intent==='News and announcements'||intent.intent==='Product releases';
+  const engagementWeight=(purposeful ? (news ? .22 : .16) : quality ? .55 : 1)*(quality?.engagementFactor??1);
   for (const key of Object.keys(values) as Signal[]) {
     const value = values[key];
     const weight=settings.weights[key]*(engagementSignal(key)?engagementWeight:1);
@@ -113,10 +115,10 @@ export function scorePost(post:Candidate, rule:Rule, settings:Settings, factors:
     return weight?[{value:signal.value/100,weight:weight*quality.strength}]:[];
   })??[];
   const rankedSignals=purposeful?signals.filter(signal=>!engagementSignal(signal.key)):signals;
-  const bonus=purposeful?Math.min(sparse?2:6,signals.reduce((sum,signal)=>sum+(engagementSignal(signal.key)?signal.value*signal.weight:0),0)):0;
+  const bonus=purposeful?Math.min(sparse?2:news?7:4,signals.reduce((sum,signal)=>sum+(engagementSignal(signal.key)?signal.value*signal.weight:0),0)):0;
   const weighted=[...rankedSignals,...qualitySignals,...(purposeful?[{value:sparse ? .62 : Math.min(1,.92+intent.details*.035),weight:22}]:[])];
   const availableWeight = weighted.reduce((a,s) => a+s.weight,0);
-  const relevanceScore = Math.round(Math.max(0,Math.min(sparse?79:100,100*weighted.reduce((a,s) => a+s.value*s.weight,0)/availableWeight + bonus - penalties.reduce((a,p) => a+p.points,0))));
+  const relevanceScore = Math.round(Math.max(0,Math.min(intent.status!=='match'?39:sparse?79:100,100*weighted.reduce((a,s) => a+s.value*s.weight,0)/availableWeight + bonus - penalties.reduce((a,p) => a+p.points,0))));
   const score=eligibility?internshipRank(relevanceScore,eligibility):relevanceScore;
   const requiredFilter=eligibility?.state==='REJECTED'?eligibility.reasons[0]:quality?.requiredFilter;
   return {reason:null,unresolved:false,keywords,intent,requiredFilter,result:{score,eligibility,modelVersion:eligibility?3:quality||intent.intent!=='Any relevant discussion'?2:1,availableWeight,matched:matched.map(t=>t.text),signals,unavailable,penalties,

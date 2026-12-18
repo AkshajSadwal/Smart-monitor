@@ -379,7 +379,7 @@ test('guided discovery, local verification, saved and dismissed views',async({pa
   await dialog.getByText('Extract from pasted listing').click();
   await dialog.getByLabel('Public listing text only',{exact:false}).fill('Pine Studio is hiring a Backend Intern. Remote worldwide. EUR 1300/month.');
   await dialog.getByText('Extract details').click();
-  await expect(dialog.getByLabel('Guaranteed monthly base',{exact:false})).toHaveValue('1300');
+  await expect(dialog.getByLabel('Fixed pay in EUR per month',{exact:false})).toHaveValue('1300');
   await dialog.getByRole('checkbox').check();
   await dialog.getByRole('button',{name:'Save review'}).click();
   await expect(dialog.getByRole('heading',{name:/Verified by you/})).toBeVisible();
@@ -399,6 +399,19 @@ test('guided discovery, local verification, saved and dismissed views',async({pa
   await cards.getByText('Undo dismissal').click();
   await expect(cards).toHaveCount(1);
   await navigate('Watchlists');
+  await page.getByText('Browse templates').click();
+  await dialog.getByLabel('Backend',{exact:true}).check();
+  await dialog.getByText('Customize template').click();
+  await expect(dialog.getByLabel('Roles for ranking')).toHaveValue('Backend');
+  await expect(dialog.getByLabel('Watchlist enabled')).not.toBeChecked();
+  await dialog.getByLabel('Work mode').selectOption('Hybrid');
+  await dialog.getByLabel('Pay period').selectOption('hour');
+  await dialog.getByLabel('Minimum fixed pay').fill('25');
+  await dialog.getByLabel('Sample text').fill('Hiring software intern. USD 20/hour. Apply now.');
+  await dialog.getByText('Test watchlist').click();
+  await expect(dialog.getByText(/REJECTED ·/)).toBeVisible();
+  page.once('dialog',box=>box.accept());
+  await dialog.getByRole('button',{name:'Cancel'}).click();
   await page.getByText('Guided setup').click();
   await dialog.getByRole('combobox',{name:'Topic',exact:true}).selectOption('Jobs and internships');
   await dialog.getByLabel('Desired roles').fill('Frontend, mobile');

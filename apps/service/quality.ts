@@ -63,10 +63,12 @@ export function normalizeLink(input:string){
 
 const months=['january','february','march','april','may','june','july','august','september','october','november','december'];
 export function currentOpening(text:string){
+  // A third-party sharer can disclaim being the recruiter for an active vacancy.
+  text=text.replace(/\bi(?: am|['’]m) not hiring[.!;,]?\s+(?=i (?:only |just )?(?:share|repost) (?:[\w-]+ ){0,4}(?:jobs|vacancies|openings) (?:posted by|from) others\b)/gi,'');
   return text.split(/\b(?:applications?|hiring|position|vacancy|role|but|since|and) (?:are |has |have |now |been |is |just |recently )*(?:re-?opened|open again)\b/i).at(-1)!;
 }
 export function deadlineDate(text:string){
-  const cue=/\b(?:deadline|closing(?: date)?|apply by|applications? closes?)\b[\s:–-]*(?:(?:is|now|on|extended to)\s+)*/g;
+  const cue=/\b(?:deadline|closing(?: date)?|apply by|applications? (?:closes?|(?:are |is )?open until))\b[\s:–-]*(?:(?:is|now|on|extended to)\s+)*/g;
   const values=[...text.matchAll(cue)].reverse();
   for(const match of values){
     const value=text.slice(match.index+match[0].length,match.index+match[0].length+60)
@@ -242,25 +244,25 @@ const experience=/\b(?:my|our|his|her|their) (?:first |last |summer )?internship
 
 const editorialIntents={
   'Technical insights and educational content':{
-    activity:/\b(?:how to|tutorial|walkthrough|guide|example|explains?|learn|debugg?ing|implement(?:ing|ation)?|released?|introduc(?:e|es|ing)|benchmark(?:s|ing)?|fixed|supports?|compare)\b/,
+    activity:/\b(?:deep dive|postmortem|root cause|profiling|open[- ]sourced?|how to|tutorial|walkthrough|guide|example|explains?|learn|debugg?ing|implement(?:ing|ation)?|released?|introduc(?:e|es|ing)|benchmark(?:s|ing)?|fixed|supports?|compare)\b/,
     specifics:[/\b(?:code|function|class|syntax|script|query|algorithm|async|api|library|framework|github|repo(?:sitory)?|changelog|dataset)\b/,
       /\b(?:performance|latency|memory|dependency|package|version|docs|pip install|docker|examples?|v\d+(?:\.\d+)+)\b/],
     reason:'Look for an explanation, implementation, tutorial, or release with technical details.',
   },
   'News and announcements':{
-    activity:/\b(?:announc(?:e|es|ed)|reports?|reported|published|confirms?|confirmed|unveiled|approved|passed|issued|according to)\b/,
+    activity:/\b(?:announc(?:e|es|ed)|reports?|reported|published|confirms?|confirmed|unveils?|unveiled|issues|disclosed|approved|passed|issued|according to)\b/,
     specifics:[/\b(?:report|statement|announcement|source|data|results?|policy|change|ruling|investigation|agreement|findings|update)\b/,
       /\b(?:today|yesterday|official|agency|ministry|court|university|company|government)\b/],
     reason:'Look for a reported event, confirmed announcement, or identifiable source.',
   },
   'Product releases':{
-    activity:/\b(?:launch(?:es|ed)?|releases?|released|roll(?:s|ed)? out|now available|shipping|drops?)\b/,
+    activity:/\b(?:launch(?:es|ed)?|releases?|released|roll(?:s|ed)? out|now (?:available|live)|ships?|shipped|shipping|drops?)\b/,
     specifics:[/\b(?:download|app|product|service|feature|model|version|pricing|price|beta|changelog|demo|store|available)\b/,
       /\bv?\d+\.\d+(?:\.\d+)?\b/],
     reason:'Look for a release announcement with a product detail, version, or way to get it.',
   },
   'Research and discoveries':{
-    activity:/\b(?:paper|study|preprint|research(?:ers?)?|experiment|discovery|findings|investigation)\b/,
+    activity:/\b(?:replication|ablation|paper|study|preprint|research(?:ers?)?|experiment|discovery|findings|investigation)\b/,
     specifics:[/\b(?:finds?|found|results?|dataset|method(?:s|ology)?|sample|peer.reviewed|doi|measured|published|evidence|authors?)\b/,
       /\b(?:arxiv|journal|university|conference|trial|observations)\b/],
     reason:'Look for a study or discovery with a finding, method, data, or publication.',
@@ -271,7 +273,7 @@ export function assessIntent(text:string,rule:Rule,policy:QualityPolicy):IntentM
   const intent=rule.intent??defaultIntent(policy.profile);
   const report=(status:IntentMatch['status'],reason:string,details=0):IntentMatch=>({intent,status,reason,details});
   if(intent==='Any relevant discussion')return report('match','Any relevant discussion is allowed.');
-  const normalized=normalize(text);
+  const normalized=normalize(text).replace(/https?:\/\/\S+/g,'https://link');
   if(intent==='Custom'){
     const details=(rule.customIntentTerms??[]).filter(term=>containsTerm(normalized,normalize(term))).length;
     return details?report('match','Found a custom intent cue.',details):report('mismatch','No custom intent cue was found.');
@@ -280,7 +282,15 @@ export function assessIntent(text:string,rule:Rule,policy:QualityPolicy):IntentM
   if(intent==='Opportunities and hiring'){
     if(recruitmentRisk(text)?.high)return report('mismatch',scamReason);
     if(closed.test(currentOpening(normalized)))return report('mismatch',closedApplications);
-    const direct=shortHiring.test(normalized)||opening.test(normalized),apply=application.test(normalized);
+    if(/\bfind me (?:someone|a company|a team) hiring\b/.test(normalized))
+      return report('mismatch','The author is seeking an opportunity.');
+    const referral=/\breferring for (?:[\w-]+ ){0,4}intern(?:ship)?s?\b/.test(normalized)&&
+      /\b(?:reply with|send|submit) (?:your |a )?(?:resume|cv|portfolio)\b/.test(normalized);
+    const vacancyCard=/^company[ \t]*[:–-][ \t]*[^\r\n]+\r?\nrole[ \t]*[:–-][ \t]*[^\r\n]*\bintern(?:ship)?\b[^\r\n]*\r?\n\s*https:\/\/\S+$/i.test(text.trim());
+    const direct=shortHiring.test(normalized)||opening.test(normalized)||referral,apply=application.test(normalized)||
+      /\bapplication link\s*:\s*https?:\/\//.test(normalized)||vacancyCard;
+    if(!direct&&!apply&&/\bcongratulations to\b.{0,110}\b(?:role|position) as\b/.test(normalized))
+      return report('mismatch','Personal experience without a current opening.');
     if(seekingOpening.test(normalized)||hiringInquiry.test(normalized)&&!apply||jobSeeker.test(normalized)&&!direct)
       return report('mismatch','The author is seeking an opportunity.');
     const namedRole=[...normalized.matchAll(/\b([a-z][\w+.-]*) (?:intern(?:s|ships?)?|engineers?|developers?|analysts?|designers?|researchers?|managers?)\b/g)]
@@ -295,6 +305,8 @@ export function assessIntent(text:string,rule:Rule,policy:QualityPolicy):IntentM
     if(experience.test(normalized))return report('mismatch','Personal experience without a current opening.');
     return report('unclear',limitedOpportunity);
   }
+  if(/\b(?:i (?:wish|need)|please (?:launch|release|ship)|hoping (?:for|that)|when will|anyone have|looking for (?:an? |some )?(?:guide|tutorial))\b/.test(normalized)&&!/(?:^|[.!?]\s+)(?:we|i) (?:have )?(?:launched|published|released|built|wrote)\b/.test(normalized))
+    return report('unclear','A request or wish, without evidence of an announcement.');
   const {activity,specifics,reason}=editorialIntents[intent];
   const details=specifics.filter(pattern=>pattern.test(normalized)).length;
   return activity.test(normalized)&&(details||/https?:\/\//.test(normalized))

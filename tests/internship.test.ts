@@ -15,6 +15,45 @@ const post=(text:string,id='1'):Candidate=>({text,id,namespace:'x',collector:'se
   metrics:{likes:0,views:0,replies:0,reposts:0}});
 const evaluate=(text:string)=>scorePost(post(text),rule,defaults,{now}).result!;
 const check=(text:string)=>evaluate(text).eligibility!;
+
+test('a posted internship fee excludes the vacancy even if it separately advertises a stipend',()=>{
+  const offer='Hiring software interns. Remote worldwide. Stipend ₹30,000/month. Apply here.';
+  const payToWork=evaluate(offer+' Fees: ₹5,000 (Internship Fee) + ₹500 membership.');
+  assert.equal(payToWork.eligibility?.kind,'Recruitment risk');
+  assert.equal(payToWork.eligibility?.state,'REJECTED');
+  assert.equal(payToWork.classification,'silent');
+  assert.equal(check(offer+' No internship fee.').state,'NEEDS VERIFICATION');
+});
+
+test('an employer and intern role with a standalone link enter review without triggering an alert',()=>{
+  const heading='Company - Example Labs\nRole-Software Intern';
+  const result=evaluate(heading+'\n\nhttps://example.org/vacancy');
+  assert.equal(result.eligibility?.state,'NEEDS VERIFICATION');
+  assert.equal(result.classification,'silent');
+  assert.equal(check(heading).state,'REJECTED');
+  assert.equal(check('My portfolio\n'+heading+'\n\nhttps://example.org/about').state,'REJECTED');
+});
+
+test('referrals and application links merit review without treating applicants or placement news as vacancies',()=>{
+  for(const text of [
+    'Referring for software intern. Remote. Reply with your portfolio and best project.',
+    'Example Ltd. Software engineer intern. Application link: https://example.org/job',
+    'Example is hiring a software intern. Apply here. I am not hiring. I just share jobs from others.'
+  ]){
+    const result=evaluate(text);
+    assert.equal(result.eligibility?.state,'NEEDS VERIFICATION',text);
+    assert.equal(result.classification,'silent');
+  }
+  assert.equal(check('Find me someone hiring for software intern roles.').kind,'Job seeker');
+  assert.equal(check('Congratulations to our student on her role as a software intern at Example https://example.org/photo').state,'REJECTED');
+  assert.equal(check('Hiring software interns. Open to only those currently in the UK.').checks.country,'incompatible');
+  assert.equal(check('Hiring software interns. Open only to candidates in India.').checks.country,'confirmed');
+  assert.equal(check('We are not hiring software interns.').state,'REJECTED');
+  assert.equal(check('Hiring software interns. Applications are open until 18th December.').deadline,'18/12 (year unknown)');
+  assert.equal(check('Hiring software interns. Applications open until December 8, 2026.').state,'REJECTED');
+  assert.equal(check('Hiring software interns. Follow us on Telegram. I am not hiring. I only share jobs posted by others.').kind,'Promotion');
+  assert.equal(check('Referring for software intern. Submit your resume. Registration fee required.').state,'REJECTED');
+});
 const approve=(text:string)=>({decision:'verified' as const,source:'https://careers.example/jobs/42',monthly:35000,checkedAt:now,hash:hash(normalize(text))});
 
 test('sanitized feed failures cannot trigger immediate or delayed alerts, even with approval or engagement',()=>{

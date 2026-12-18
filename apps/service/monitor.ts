@@ -272,9 +272,9 @@ export class Monitor {
       'SELECT collected_at,metrics FROM engagement_snapshots WHERE namespace=? AND post_id=? AND collected_at BETWEEN ? AND ? ORDER BY collected_at DESC LIMIT 1',
       namespace,id,candidate.observedAt-6*60*minute,candidate.observedAt-5*minute);
     const prefs=this.store.preferences(namespace,authorId);
-    const affinity=authorId ? this.store.get<{sum:number|null}>(`
-      SELECT sum(CASE WHEN f.rating IN ('irrelevant','spam','duplicate','misleading') THEN -1 WHEN f.rating='useful' OR f.favorite=1 THEN 1 ELSE 0 END) sum
-      FROM feedback f JOIN posts p ON p.namespace=f.namespace AND p.id=f.post_id WHERE p.namespace=? AND p.author_id=?`,namespace,authorId)?.sum : null;
+    const affinity=authorId ? this.store.get<{sum:number|null;n:number}>(`
+      SELECT sum(CASE WHEN f.rating IN ('irrelevant','spam','duplicate','misleading') THEN -1 WHEN f.rating='useful' OR f.favorite=1 THEN 1 ELSE 0 END) sum, count(*) n
+      FROM feedback f JOIN posts p ON p.namespace=f.namespace AND p.id=f.post_id WHERE p.namespace=? AND p.author_id=? AND p.id<>? AND (f.rating IS NOT NULL OR f.favorite=1)`,namespace,authorId,id) : undefined;
     const feedback=this.store.feedback(namespace,id);
     const imported=candidate.observation.startsWith('manual:');
     const relation=(kind:string,slot:string)=>imported?undefined:this.store.get<{value:number}>(`
@@ -293,7 +293,7 @@ export class Monitor {
       "SELECT json_extract(metadata,'$.listingReview') review FROM post_display WHERE namespace='x' AND post_id=?",id):undefined;
     const review=saved?.review?json<ListingReview>(saved.review):undefined;
     const factors={...prefs,now,review:review&&review.hash===hash(normalize(candidate.text))?review:undefined,
-      feedback:feedback.rating==='irrelevant'||reported?0:feedback.rating==='useful'||feedback.favorite?1:affinity?+(affinity>0):undefined,
+      feedback:feedback.rating==='irrelevant'||reported?0:feedback.rating==='useful'||feedback.favorite?1:affinity?.sum&&affinity.n>=3 ? .5+.5*affinity.sum/(affinity.n+2) : undefined,
       authorMedianLikes:authorLikes.length>=5?authorLikes[Math.floor(authorLikes.length/2)]:undefined,
       previous:previous?{collectedAt:previous.collected_at,metrics:json<Metrics>(previous.metrics)}:undefined,
       repeated:!!(authorId && this.store.get('SELECT 1 FROM posts WHERE namespace=? AND author_id=? AND content_hash=? AND id<>? AND first_seen_at BETWEEN ? AND ? LIMIT 1',

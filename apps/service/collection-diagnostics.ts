@@ -6,9 +6,9 @@ export const browserHandoffReason=z.enum([
   'browser-auth-missing','browser-auth-ambiguous','browser-auth-changed','browser-csrf-missing','browser-csrf-ambiguous',
 ]);
 export const workerFailureReason=z.enum([
-  'worker-unavailable','worker-busy','worker-credentials-invalid','worker-account-inactive','worker-profile-unavailable','worker-request-failed','worker-response-invalid',
+  'worker-unavailable','worker-timeout','worker-output-limit','worker-busy','worker-credentials-invalid','worker-account-inactive','worker-profile-unavailable','worker-request-failed','worker-response-invalid',
   'upstream-auth-rejected','upstream-logged-out-page','upstream-restricted','upstream-verification','upstream-network-failure','upstream-response-invalid','upstream-error',
-  'request-limited',
+  'request-limited','capacity-exhausted','upstream-rate-limited',
 ]);
 export const collectionReason=z.enum([
   ...browserHandoffReason.options,...workerFailureReason.options,

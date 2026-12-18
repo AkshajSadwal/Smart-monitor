@@ -171,7 +171,7 @@ async function serve() {
     store.db.pragma('secure_delete = ON');
     store.db.transaction(()=>{
       for (const table of ['notifications','monitoring_jobs','scores','posts','watchlists','author_preferences','authors','account_relationships','usage_buckets','notification_limits']) store.db.exec('DELETE FROM '+table);
-      store.run("DELETE FROM settings WHERE key NOT IN ('twscrape:requests','twscrape:hold','twscrape:search-next','twscrape:lookup-next')");
+      store.run("DELETE FROM settings WHERE key NOT IN ('twscrape:requests','twscrape:hold','twscrape:hold-source','twscrape:search-next','twscrape:lookup-next')");
       store.run("INSERT INTO local_accounts VALUES ('default',1,0)");
       store.run("UPDATE data_sources SET active=0,configured=0,status='Retired',account_id=NULL,vault_ref=NULL,error_code=NULL,last_success_at=NULL,gap=NULL WHERE id='x'");
       store.run("UPDATE data_sources SET active=0,configured=0,status='Unsupported',account_id=NULL,vault_ref=NULL,error_code=NULL,last_success_at=NULL,gap=NULL WHERE id='session'");

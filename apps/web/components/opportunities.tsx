@@ -79,7 +79,7 @@ export function ListingReview({post,lists,path,run,load}:{post:Post;lists:Watchl
         const data=new FormData(event.currentTarget);
         save({listId:list.id,revision:match.revision,text:post.text,confirmed:true,decision,source:data.get('source'),
           role:data.get('role')||undefined,employer:data.get('employer')||undefined,
-          monthly:data.get('pay')?Number(data.get('pay')):undefined,deadline:data.get('deadline')?Date.parse(String(data.get('deadline'))):undefined});
+          [prefs?.period&&prefs.period!=='month'?'fixedBase':'monthly']:data.get('pay')?Number(data.get('pay')):undefined,deadline:data.get('deadline')?Date.parse(String(data.get('deadline'))):undefined});
       }}>
         <p>{jobRequirements(prefs)||'Check your watchlist requirements'}</p>
         <p className="subtle">Check the employer page independently. One review per post, valid for up to 24 hours. A new review replaces the previous one.</p>
@@ -97,7 +97,7 @@ export function ListingReview({post,lists,path,run,load}:{post:Post;lists:Watchl
         {decision==='verified'&&<div className="form-grid" key={parsed?'extracted':'original'}>
           <label>Role<input name="role" required={job.multiple} maxLength={100} defaultValue={parsed?.role??(job.multiple?'':job.role)}/></label>
           <label>Employer<input name="employer" maxLength={100} defaultValue={parsed?.employer??job.employer}/></label>
-          <label>Guaranteed monthly base in {prefs.currency} at current rates<input type="number" name="pay" min={prefs.minimum||1} required={prefs.minimum>0} defaultValue={parsed?.monthly}/></label>
+          <label>Fixed pay in {prefs.currency} per {prefs.period??'month'}<input type="number" name="pay" min={prefs.minimum||1} step="0.01" required={prefs.minimum>0||prefs.paidOnly} defaultValue={(!prefs.period||prefs.period==='month')&&parsed?.currency===prefs.currency?parsed.monthly:undefined}/></label>
           <label>Deadline in local time, if stated<input type="datetime-local" name="deadline"/></label>
         </div>}
         <label className="check"><input key={decision+!!parsed} type="checkbox" required/>{decision==='verified'?

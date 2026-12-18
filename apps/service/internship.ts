@@ -4,7 +4,7 @@ import {deadlineDate,recruitmentRisk,currentOpening} from './quality';
 
 const day=86_400_000;
 export type ListingReview={hash:string;checkedAt:number;source:string;decision:'verified'|'office'|'country'|'closed'|'pay'|'experience'|'education';
-  monthly?:number;deadline?:number;role?:string;employer?:string;listId?:string;revision?:number};
+  monthly?:number;fixedBase?:number;deadline?:number;role?:string;employer?:string;listId?:string;revision?:number};
 const rejection={office:'Work arrangement does not match',country:'Listing excludes your location',closed:'Official listing closed',
   pay:'Guaranteed pay below minimum',experience:'Experience requirements not met',education:'Academic requirements not met'};
 
@@ -32,7 +32,8 @@ function geography(text:string,home:string){
   const denied=!!country&&exclusions.some(m=>own.some(alias=>containsTerm(m[1],alias)));
   const codes=regions.flat().join('|').replaceAll('.','\\.');
   const limit=new RegExp('\\b(?:('+codes+')(?:[ -]based)?(?: (?:citizens?|residents?|candidates?|applicants?))?[ -]only|(?:must|need to|required to) (?:be (?:currently )?(?:legally )?(?:based|located|resident|authori[sz]ed to work)|reside|live|work legally) (?:in|within) (?:the )?('+codes+')|('+codes+') (?:citizenship|residency|work (?:permit|authori[sz]ation)) (?:is )?required|remote (?:within|only in) (?:the )?('+codes+'))\\b');
-  const region=limit.exec(text)?.slice(1).find(Boolean);
+  const restricted=text.replace(/\bopen (?:only to|to only) (?:those|applicants|candidates) (?:currently |already )?in (?:the )?/g,'must reside in ');
+  const region=limit.exec(restricted)?.slice(1).find(Boolean);
   const local=!!country&&own.some(alias=>containsTerm(text,alias)&&(
     text.includes('remote '+alias)||text.includes(alias+' remote')||text.includes('remote - '+alias)||text.includes('remote ('+alias+')')||
     ['open to ','eligible in ','work from ','hiring in ','applicants from ','remote in '].some(prefix=>text.includes(prefix+alias))));
@@ -55,7 +56,7 @@ function compensation(text:string,j:JobPreferences):Pick<InternshipEligibility,'
     return {status:check(false,true),pay:'Unpaid or no guaranteed base',variable};
   // A monthly label can introduce the amount instead of following it.
   text=text.replace(/\bmonthly (?:base |fixed )?(?:pay|stipend|salary|compensation)\s*[:=-]?\s*((?:inr|rs\.?|usd|eur|gbp|[₹$€£])\s*\d[\d,.]*k?)(?![\d,k.])(?!(?:\s*(?:to|[-–—]|\/|per |monthly)))/g,'$1 monthly');
-  const rates=/(₹|inr\b|rs\.?|usd|eur|gbp|cad|aud|sgd|[$€£])?\s*(\d[\d,]*(?:\.\d+)?)\s*(k)?(?:\s*(?:[-–—]|to)\s*(?:₹|inr|rs\.?|[$€£])?\s*(\d[\d,]*(?:\.\d+)?)\s*(k)?)?\s*(?:fixed |guaranteed )?(?:\/\s*|per\s+)?(monthly|months?|mo|pm|hours?|hr|hourly|annual|year|week|fixed|base)\b/g;
+  const rates=/(₹|inr\b|rs\.?|usd|eur|gbp|cad|aud|sgd|[$€£])?\s*(\d[\d,]*(?:\.\d+)?)\s*(k)?(?:\s*(?:[-–—]|to)\s*(?:₹|inr|rs\.?|[$€£])?\s*(\d[\d,]*(?:\.\d+)?)\s*(k)?)?\s*(?:fixed |guaranteed )?(?:\/\s*|per\s+)?(monthly|months?|mo|pm|hours?|hr|hourly|annual|yearly|year|week|total|fixed|base)\b/g;
   for(const m of text.matchAll(rates)){
     const clause=text.slice(Math.max(0,m.index-60),m.index).split(/[;.!|+\n]/).at(-1)!;
     const prefix=clause.split(/\b(?:stipend|base pay|fixed pay)\b/).at(-1)!;
@@ -65,23 +66,24 @@ function compensation(text:string,j:JobPreferences):Pick<InternshipEligibility,'
     const raw=m[0].trim(),currency=/^(₹|inr|rs\.?)$/.test(m[1])?'INR':m[1]==='€'?'EUR':m[1]==='£'?'GBP':m[1]?.toUpperCase();
     const frequency=/^(?:mo|pm)/.test(m[6])||/\bmonthly\b/.test(clause)?'monthly':m[6];
     const info={currency,frequency,variable};
-    if(/\b(?:up to|upto|potential|performance[- ]based|variable|including incentives)\b/.test(clause)||/^\s*[,(-]?\s*(?:based on performance|performance[- ]based|including (?:bonus|incentives)|variable)/.test(suffix))
+    if(/\b(?:estimat(?:e|ed)|expected|approximate(?:ly)?|up to|upto|potential|performance[- ]based|variable|including incentives)\b/.test(clause)||/^\s*[,(-]?\s*(?:based on performance|performance[- ]based|including (?:bonus|incentives)|variable)/.test(suffix))
       return {...unknown(raw+' · guaranteed base unclear'),...info};
-    if(currency!==j.currency||frequency!=='monthly'&&!(/fixed|base/.test(frequency)&&/\s*(?:\+|plus).{0,32}(?:incentive|bonus)/.test(suffix)))
-      return {...unknown(raw+' · check monthly equivalent'),...info};
+    const period=frequency==='monthly'?'month':frequency.startsWith('h')?'hour':/^(year|annual)/.test(frequency)?'year':frequency;
+    if(currency!==j.currency||period!==(j.period??'month')&&!(/fixed|base/.test(frequency)&&/\s*(?:\+|plus).{0,32}(?:incentive|bonus)/.test(suffix)))
+      return {...unknown(raw+' · check currency or pay period'),...info};
     const amount=(n:string,k:boolean)=>Number(n.replaceAll(',',''))*(k?1000:1);
     const base=amount(m[2],!!m[3]||!!m[5]&&+m[2]<1000),upper=m[4]?amount(m[4],!!m[5]):base;
     if(base<j.minimum&&upper>=j.minimum)return {...unknown(raw+' · negotiate or confirm the minimum'),...info};
-    if(frequency!=='monthly'&&base>=j.minimum)return {...unknown(raw+' · check payment frequency'),...info};
+    if(period!==(j.period??'month')&&base>=j.minimum)return {...unknown(raw+' · check payment frequency'),...info};
     return {status:check(base>=j.minimum,base<j.minimum),pay:raw,monthly:frequency==='monthly'?base:undefined,...info};
   }
-  return unknown('Monthly base unknown');
+  return unknown(j.period&&j.period!=='month'?'Fixed pay unknown':'Monthly base unknown');
 }
 
 function extract(raw:string){
   const lines=raw.replace(/https?:\/\/\S+/g,'').trim();
   const employer=/(?:^|\n|[.!|:]\s*)([A-Z][\w.-]*(?: [A-Z][\w.-]*){0,3}) is (?:now )?[Hh]iring\b/.exec(lines)?.[1]
-    ??/(?:\b[Cc]ompany(?: name)?:\s*|\bat )([A-Z][\w.-]*(?: [A-Z][\w.-]*){0,3})/.exec(lines)?.[1];
+    ??/(?:\b[Cc]ompany(?: name)?\s*[:–-]\s*|\bat )([A-Z][\w.-]*(?: [A-Z][\w.-]*){0,3})/.exec(lines)?.[1];
   const role=/(?:\b(?:role|position|title)\s*[:–-]\s*|\bhiring\s*:?\s*(?:for )?(?:an? )?(?:fully )?(?:remote )?)((?:[\w.+#-]+ ){0,5}(?:intern(?:ship)?s?|engineers?|developers?|analysts?|researchers?|managers?|designers?))\b/i.exec(lines)?.[1]
     ??/\b((?:software|front[ -]?end|back[ -]?end|full[ -]?stack|web|data|marketing|sde|swe|machine learning|design)(?: [\w-]+){0,2} intern(?:ship)?s?)\b/i.exec(lines)?.[1];
   const location=/\blocation\s*[:–-]\s*([^;|\n.!]{2,64})/i.exec(lines)?.[1];
@@ -98,19 +100,21 @@ export function assessInternship(post:Candidate,intent:IntentMatch,now:number,re
   const skills=j.skills.filter(inPost);
   const fields=extract(post.text);
   const {status:payCheck,...pay}=compensation(text,j);
-  const intern=/\bintern(?:s|ships?)?\b/.test(text);
+  const fellowship=/\bpaid fellowships?\b/.test(text);
+  const intern=fellowship||/\bintern(?:s|ships?)?\b/.test(text);
   const multiple=/\b(?:multiple (?:vacancies|roles|openings)|(?:[a-z]+ intern(?:ship)?s?)\s*(?:,|and|&|\/|\|)\s*(?:\w+ ){1,3}intern(?:ship)?s?|(?:frontend|backend|design|marketing) (?:and|&|\/) (?:frontend|backend|design|marketing) interns?)\b/.test(text);
-  const seeking=candidate.test(text)||intent.reason.includes('seeking an opportunity')||
+  const seeking=/\bi (?:just |recently )?(?:applied|interviewed) for\b/.test(text)&&!/(?:we are|we['’]re) hiring/.test(text)||candidate.test(text)||intent.reason.includes('seeking an opportunity')||
     /\b(?:seeking|looking for|searching for|looking to land) (?:an? |my )?(?:\w+ ){0,4}internship\b(?! candidate)/.test(text)&&!/\bwe (?:are )?looking/.test(text)||
     /\b(?:does anyone|anyone know|let me know if|is anyone|can someone|i['’]d love to|please dm me if|if you(?: are|['’]re)|if (?:your )?(?:team|company|startup))\b.{0,50}\b(?:hiring|refer|openings?)\b/.test(text);
-  const promo=promotion.test(text);
+  const promo=promotion.test(text)||/\bfollow (?:me|us) on (?:telegram|whatsapp)\b/.test(text);
   const course=/\b(?:enrol+l?|register|apply|join|buy)\b[^.!?]{0,80}\b(?:bootcamp|course|coaching|webinar|workshop)\b/.test(text)&&!/\b(?:hiring|recruiting) (?:an? |for )?(?:[\w.-]+ ){0,3}intern\b/.test(text);
   const roundup=course||/\b(?:tracking [\d,]+ open|few (?:top|worth)|roundup|internship discovery|(?:agent|platform|tool) that finds)\b/.test(text);
-  const opening=intent.intent==='Opportunities and hiring'&&intent.status==='match'||
+  const opening=/\b(?:interns?|developers?|engineers?) wanted\b.{0,100}\b(?:dm|send|apply|email)\b/.test(text)||
+    fellowship&&/\b(?:apply|accepting applications|open)\b/.test(text)||intent.intent==='Opportunities and hiring'&&intent.status==='match'||
     /\b(?:hiring|openings?|apply|accepting applications|applications? (?:are |have )?(?:open|reopened)|internship vacancy|recruiting|join our team|we(?: are|['’]re) (?:seeking|looking for))\b|\brole:\s*\w/.test(text)||
     /\bintern(?:ship)? (?:at|with) \w/.test(text)&&/https?:\/\//.test(post.text);
-  const claims=text.replace(/\b(?:no|without|zero|never pay|do not pay|not) (?:an? |any )?(?:registration fee|security deposit|application fee|paid training|guaranteed selection|payment|fees?)s?\b/g,'');
-  const risk=!!recruitmentRisk(text)||/\b(?:paid training (?:is )?(?:required|mandatory)|(?:mandatory|required) paid training|pay to work|pay for training|guaranteed (?:selection|placement)|security deposit|(?:registration|application|joining|processing) fees?|(?:pay|send|transfer) .{0,32}(?:to (?:secure|apply)|deposit|upi))\b/.test(claims);
+  const claims=text.replace(/\b(?:no|without|zero|never pay|do not pay|not) (?:an? |any )?(?:(?:registration|application|internship) fee|security deposit|paid training|guaranteed selection|payment|fees?)s?\b/g,'');
+  const risk=!!recruitmentRisk(text)||/\b(?:paid training (?:is )?(?:required|mandatory)|(?:mandatory|required) paid training|pay to work|pay for training|guaranteed (?:selection|placement)|security deposit|(?:registration|application|joining|processing|internship) fees?|(?:pay|send|transfer) .{0,32}(?:to (?:secure|apply)|deposit|upi))\b/.test(claims);
   const status=currentOpening(text);
   const closed=/\b(?:applications? (?:are |have |now |been |is |has |were )*(?:closed|ended|cancelled|canceled)|no longer (?:hiring|accepting|open)|(?:role|position|vacancy) (?:is |has been |already )*filled|(?:internship|hiring) (?:has been |is |was )?(?:cancelled|canceled|closed|completed|ended)|deadline (?:has )?passed|not (?:currently )?hiring|(?:nobody|no one) is hiring|(?:all )?roles? (?:are )?filled|hiring (?:is )?(?:over|on hold|paused))\b/.test(status);
   const date=deadlineDate(status);
@@ -122,16 +126,20 @@ export function assessInternship(post:Candidate,intent:IntentMatch,now:number,re
   const onsite=office.test(mode)||/\b(?:mandatory|required|compulsory) (?:weekly |monthly |regular )?(?:campus|office|on[ -]?site) (?:visits?|days?|attendance|meetings?)\b/.test(mode)||/\b(?:office|campus) (?:visits?|days?) (?:are |is )?(?:mandatory|required)|\b\d+ days? (?:a |per )?week (?:in|at) (?:the )?office\b/.test(mode);
   const choice=/\b(?:hybrid|on[ -]?site) or (?:fully )?remote\b|\bremote or (?:hybrid|on[ -]?site)\b/.test(mode);
   const geo=geography(text.replace(/\bexclusively\b/g,'only'),j.country);
-  const expText=text.replace(/\b(?:no|without) (?:prior |professional |work |industry )*(?:experience|internships?) (?:is )?(?:needed|required|necessary)\b|\b0\s*[-–]\s*\d+\s*(?:years?|yrs?|months?)/g,'');
+  const expText=text.replace(/\b(?:preferred|nice to have|optional)(?: qualifications?)?\s*[:–-][^.!;]*/g,'')
+    .replace(/\b\d+\+? (?:years?|months?) (?:of )?(?:(?:work|professional|industry) )?experience (?:is )?(?:preferred|optional|a plus)\b/g,'').replace(/\b(?:no|without) (?:prior |professional |work |industry )*(?:experience|internships?) (?:is )?(?:needed|required|necessary)\b|\b0\s*[-–]\s*\d+\s*(?:years?|yrs?|months?)/g,'');
   const exp=expText.match(experienced)?.[0]??expText.match(/\b(?:prior|previous|professional|commercial|industry|work) (?:work )?(?:experience|internship) (?:is )?(?:mandatory|required|a must)|\b(?:must have|requires?) (?:prior |previous )?(?:work |professional )?experience|\b[1-9]\d*\+?\s*(?:years?|yrs?|months?) (?:of )?experience (?:is )?(?:required|mandatory)/)?.[0];
   const education=text.replace(/\b(?:no|without) (?:college |university |bachelor['’]?s? )?(?:degree|enroll?ment|student status|college)(?: (?:needed|required))?|\b(?:degree|enroll?ment) (?:is )?(?:not required|optional|preferred)|\b(?:degree|bachelor['’]?s?) or equivalent (?:experience|projects?)\b/g,'');
   const degree=education.match(/\b(?:(?:a )?(?:bachelor['’]?s?|master['’]?s?|college|university|cs|engineering|graduate)?\s*(?:degree|b\.?tech|b\.?sc|graduate)s? (?:is )?(?:required|mandatory|only)|(?:must (?:hold|have)|requires?|minimum(?: qualification)?[: ]+|degree required) (?:an? )?(?:bachelor|master|degree|b\.?tech|graduate|college degree))/)?.[0];
   const enrollment=education.match(/\b(?:(?:must be |only |open (?:only )?to |for |requires? )?(?:currently enrolled|pursuing (?:an? )?(?:bachelor|master|degree|b\.?tech))|(?:college |university |current |final.year |full.time )*students? only|(?:must be|only|open only to) (?:an? )?(?:college |university |current |full.time )*student|(?:active |current )?enroll?ment (?:is )?(?:mandatory|required)|returning to (?:college|school|university))\b/)?.[0];
   const roleMatch=j.roles.some(inPost);
   const unrelated=j.roles.length>0&&!roleMatch&&!skills.length&&/\b(?:sales|marketing|finance|hr|content writer|graphic design|business development|software|legal|accounting|operations) intern\b/.test(text);
+  const hybrid=/\bhybrid\b/.test(mode);
+  const years=exp?.match(/(\d+)\+?\s*(years?|yrs?|months?)/);
+  const overLimit=j.maxExperience!==undefined&&years&&Number(years[1])>j.maxExperience*(years[2].startsWith('month')?12:1);
   const checks:InternshipEligibility['checks']={
-    remote:check(j.mode==='On-site'?onsite:remote&&!onsite,!choice&&(j.mode==='Remote'&&onsite||j.mode==='On-site'&&remote&&!onsite)),
-    country:geo.status,stipend:payCheck,experience:check(fresher.test(text),j.beginner&&!!exp),
+    remote:check(j.mode==='Hybrid'?hybrid:j.mode==='On-site'?onsite&&!hybrid:remote&&!onsite,!choice&&(j.mode==='Hybrid'&&!hybrid&&(remote||onsite)||j.mode==='On-site'&&hybrid||j.mode==='Remote'&&onsite||j.mode==='On-site'&&remote&&!onsite)),
+    country:geo.status,stipend:payCheck,experience:check(fresher.test(text),j.beginner&&!!exp||!!overLimit),
     education:check(/\bno (?:college )?degree required\b/.test(text),j.noDegree&&!!degree||j.noEnrollment&&!!enrollment),
     open:check(false,expired),fit:check(roleMatch||!!skills.length,unrelated||j.employment==='Internship'&&!intern||j.employment==='Job'&&intern&&!multiple)
   };
@@ -146,6 +154,7 @@ export function assessInternship(post:Candidate,intent:IntentMatch,now:number,re
   }else if(promo)kind='Aggregator vacancy';
   if(checks.remote==='incompatible')reasons.push('Work arrangement does not match');
   if(checks.country==='incompatible')reasons.push('Residency or work authorization excludes '+j.country);
+  if(j.includeUnknown===false&&payCheck==='unknown'&&/unknown$/.test(pay.pay)&&!review?.monthly&&!review?.fixedBase)reasons.push('Compensation not disclosed');
   if(checks.stipend==='incompatible')reasons.push('Unpaid or guaranteed base below minimum');
   if(checks.experience==='incompatible')reasons.push('Prior experience required');
   if(checks.education==='incompatible')reasons.push('Degree or enrolment required');
@@ -157,7 +166,9 @@ export function assessInternship(post:Candidate,intent:IntentMatch,now:number,re
     const field=({office:'remote',country:'country',closed:'open',pay:'stipend',experience:'experience',education:'education'} as const)[review.decision];
     checks[field]='incompatible';
   }
-  const verified=review?.decision==='verified'&&review.checkedAt<=now&&now<validUntil&&(review.monthly??0)>=j.minimum&&post.createdAt!==null&&(!multiple||!!review.role);
+  const period=j.period??'month';
+  const reviewedBase=period==='month'?review?.monthly:review?.fixedBase;
+  const verified=review?.decision==='verified'&&review.checkedAt<=now&&now<validUntil&&(reviewedBase??0)>=Math.max(j.minimum,j.paidOnly?1:0)&&post.createdAt!==null&&(!multiple||!!review.role);
   const state=reasons.length?'REJECTED':verified?'VERIFIED':'NEEDS VERIFICATION';
   if(state==='VERIFIED'){
     checks.open='confirmed';
@@ -166,10 +177,11 @@ export function assessInternship(post:Candidate,intent:IntentMatch,now:number,re
     if(j.beginner)checks.experience='confirmed';
     if(j.noDegree||j.noEnrollment)checks.education='confirmed';
     if(j.roles.length)checks.fit='confirmed';
-    if(review?.monthly)Object.assign(pay,{pay:j.currency+' '+review.monthly.toLocaleString('en-US')+'/month',monthly:review.monthly,currency:j.currency,frequency:'monthly'});
-    if(j.minimum)checks.stipend='confirmed';
+    if(reviewedBase)Object.assign(pay,{pay:j.currency+' '+reviewedBase.toLocaleString('en-US')+'/'+period,monthly:period==='month'?reviewedBase:undefined,currency:j.currency,frequency:period==='month'?'monthly':period});
+    if(j.minimum||j.paidOnly)checks.stipend='confirmed';
   }
   if(state==='NEEDS VERIFICATION'){
+    if(j.city&&!inPost(j.city))reasons.push('Check location · '+j.city);
     if(review)reasons.push('Review out of date or incomplete');
     if(multiple)reasons.push('Multiple roles · verify one role and its terms together');
     if(promo)reasons.push('Promoted alongside a group or service');
@@ -179,8 +191,8 @@ export function assessInternship(post:Candidate,intent:IntentMatch,now:number,re
   }
   return {state,kind,checks,skills,reasons,hours,reviewed:!!review,validUntil:state==='VERIFIED'?validUntil:end,
     ...fields,...pay,minimum:j.minimum,role:review?.role||fields.role,employer:review?.employer||fields.employer,
-    employment:intern?'Internship':text.match(/\b(?:full[- ]time|part[- ]time|contract)\b/)?.[0],multiple,
-    region:geo.region,mode:state==='VERIFIED'&&j.mode!=='Any'?j.mode:choice?'Remote option':onsite?'Office required':remote?'Remote':undefined,
+    employment:fellowship?'Fellowship':intern?'Internship':text.match(/\b(?:full[- ]time|part[- ]time|contract)\b/)?.[0],multiple,
+    region:geo.region,mode:state==='VERIFIED'&&j.mode!=='Any'?j.mode:choice?'Remote option':hybrid?'Hybrid':onsite?'Office required':remote?'Remote':undefined,
     education:degree||enrollment,experience:exp||text.match(fresher)?.[0],
     deadline:review?.deadline?new Date(review.deadline).toISOString().slice(0,10):end?new Date(end-day).toISOString().slice(0,10):date?date.day+'/'+date.month+' (year unknown)':undefined,
     source:review?.source,checkedAt:review?.checkedAt};
@@ -191,7 +203,7 @@ export function internshipRank(score:number,e:InternshipEligibility){
   const fit=Math.min(8,e.skills.length*2);
   const evidence=Object.values(e.checks).filter(v=>v==='confirmed').length;
   const bonus=e.minimum&&e.monthly?Math.min(5,Math.floor(5*Math.max(0,e.monthly/e.minimum-1))):0;
-  const context=(e.employer?3:0)+(e.url?3:0)+(e.deadline?2:0)-(e.kind==='Aggregator vacancy'?14:0);
+  const context=(e.kind==='Employer announcement'?3:0)+(e.employer?3:0)+(e.url?3:0)+(e.deadline?2:0)-(e.kind==='Aggregator vacancy'?14:0);
   return e.state==='VERIFIED'?Math.min(99,Math.round(score*.55)+33+fit+bonus+context):
     Math.max(0,Math.min(79,Math.round(score*.43)+evidence*5+fit+bonus+context));
 }
