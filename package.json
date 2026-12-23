@@ -1,7 +1,7 @@
 {
   "name": "x-smart-monitor",
   "private": true,
-  "version": "0.3.0",
+  "version": "0.4.0",
   "type": "module",
   "engines": {
     "node": "^24.22.3"
@@ -46,12 +46,15 @@
     "typescript-eslint": "^8.0.0"
   },
   "overrides": {
+    "electron-updater": {"semver": "7.8.6"},
+    "glob@14": {"minimatch": "11.0.19"},
     "@electron/universal": {
       ".": "3.0.6",
-      "minimatch": "11.0.9"
+      "minimatch": "11.0.19"
     },
     "app-builder-lib": {
-      "minimatch": "11.0.9"
+      "semver@7": "7.8.6",
+      "minimatch": "11.0.19"
     }
   },
   "allowScripts": {

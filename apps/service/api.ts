@@ -4,7 +4,8 @@ import { existsSync,readFileSync,readdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { createHash,randomBytes,timingSafeEqual } from 'node:crypto';
 import { z } from 'zod';
-import { normalize,accountSlot,browserActionSchema,collectorSchema,feedbackSchema,freshnessCutoff,historyCollectorSchema,isFresh,kindSchema,metricsSchema,namespaceSchema,preferencesSchema,settingsSchema,unknownMetrics,watchlist,X_MIN_POLL_SECONDS,type BrowserAccount,type BrowserAction,type Candidate,type Post,type SourceInfo,type WatchlistPreview } from '../../packages/contracts/index';
+import {boardId,directory,scan} from './employers';
+import { employerBoard,normalize,accountSlot,browserActionSchema,collectorSchema,feedbackSchema,freshnessCutoff,historyCollectorSchema,isFresh,metricsSchema,namespaceSchema,preferencesSchema,settingsSchema,unknownMetrics,watchlist,X_MIN_POLL_SECONDS,type BrowserAccount,type BrowserAction,type Candidate,type Post,type SourceInfo,type WatchlistPreview } from '../../packages/contracts/index';
 import { freshnessFilter,localTime,scorePost } from './rank';
 import { hash,postSelect,type PostRow } from './storage';
 import type { Monitor } from './monitor';
@@ -13,6 +14,7 @@ import type {LocalAccounts} from './local-accounts';
 import type {TwscrapeWorker} from './twscrape-worker';
 import {selectedPost,importedPosts} from './manual-posts';
 import {listingAddress,assessInternship} from './internship';
+import {feedScope,feedSchema,freshSql} from './feed';
 import {assessQuality} from './quality';
 
 const nonce=()=>randomBytes(32).toString('base64url');
@@ -26,13 +28,6 @@ const denied=()=>new ApiError(403,'FORBIDDEN','This local request is forbidden.'
 const choice=z.strictObject({id:collectorSchema});
 const itemParams=z.strictObject({id:z.string().regex(/^[\w-]{1,100}$/),namespace:namespaceSchema});
 const idParam=z.strictObject({id:z.uuid()});
-function freshSql(post:string,now:number,defaultCutoff:number|null,alias='w'){
-  const cutoff=`CASE json_extract(${alias}.rule_json,'$.freshness.mode') WHEN 'none' THEN NULL
-    WHEN 'after' THEN json_extract(${alias}.rule_json,'$.freshness.at')
-    WHEN 'duration' THEN max(0,${now}-1000*json_extract(${alias}.rule_json,'$.freshness.seconds')) ELSE ${defaultCutoff??'NULL'} END`;
-  return `((${cutoff}) IS NULL OR ${post}.created_at BETWEEN (${cutoff}) AND ${now+60_000})`;
-}
-
 export function createApi(monitor:Monitor,options:{
   webRoot?:string;profile:string;controlToken:string;stop:()=>void;
   browserLauncher?:(url:string)=>string;
@@ -40,7 +35,7 @@ export function createApi(monitor:Monitor,options:{
   website?:WebsiteSession;
   accounts?:LocalAccounts;
   collectionPermission?:(enabled:boolean)=>void;
-  twscrape?:Pick<TwscrapeWorker,'status'|'normalize'>;
+  twscrape?:Pick<TwscrapeWorker,'status'|'normalize'>&Partial<Pick<TwscrapeWorker,'close'>>;
   cleanupRetiredCredentials?:()=>Promise<void>;
   erase:()=>Promise<void>;
   eraseForUninstall?:boolean;
@@ -141,7 +136,13 @@ export function createApi(monitor:Monitor,options:{
     await options.erase();
     return {erased:true};
   });
-  api.post('/api/control/pause',req=>monitor.pause(z.strictObject({paused:z.boolean()}).parse(req.body).paused));
+  function pause(body:unknown){
+    const {paused}=z.strictObject({paused:z.boolean()}).parse(body);
+    const result=monitor.pause(paused);
+    if(paused)options.twscrape?.close?.();
+    return result;
+  }
+  api.post('/api/control/pause',req=>pause(req.body));
   api.post('/api/control/bootstrap',req=>{
     const {post,source,external}=z.strictObject({post:z.string().regex(/^[\w-]{1,100}$/).optional(),source:namespaceSchema.optional(),external:z.literal(true).optional()}).parse(req.body??{});
     const fragment=nonce(),now=Date.now();
@@ -184,7 +185,7 @@ export function createApi(monitor:Monitor,options:{
   });
   api.get('/api/v1/session',req=>({view:attached.get(req)!.view}));
   api.get('/api/v1/monitor',()=>monitor.status);
-  api.put('/api/v1/monitor',req=>monitor.pause(z.strictObject({paused:z.boolean()}).parse(req.body).paused));
+  api.put('/api/v1/monitor',req=>pause(req.body));
   api.get('/api/v1/overview',()=>{
     const {source}=monitor.status;
     const now=monitor.clock(),settings=store.settings;
@@ -193,15 +194,13 @@ export function createApi(monitor:Monitor,options:{
     const rows=store.all<{first_seen_at:number;priority:number}>(`SELECT p.first_seen_at,max(w.enabled=1 AND s.score>=json_extract(w.rule_json,'$.immediate') AND coalesce(json_extract(s.explanation,'$.eligibility.state'),'VERIFIED')='VERIFIED') priority
       FROM posts p JOIN scores s ON s.namespace=p.namespace AND s.post_id=p.id JOIN watchlists w ON w.id=s.list_id
       WHERE EXISTS(SELECT 1 FROM post_sources o WHERE o.namespace=p.namespace AND o.post_id=p.id AND o.collector=?) AND p.first_seen_at>=?
-      AND w.enabled=1 AND json_extract(s.explanation,'$.quality.filtered') IS NULL AND ${freshSql('p',now,freshnessCutoff(settings.freshness,now))}
+      AND w.enabled=1 AND json_extract(s.explanation,'$.quality.filtered') IS NULL AND json_extract(s.explanation,'$.eligibility.lowConfidence') IS NULL AND ${freshSql('p',now,freshnessCutoff(settings.freshness,now))}
       GROUP BY p.namespace,p.id`,source,now-26*3600_000)
       .filter(row=>localTime(row.first_seen_at,settings.quiet.zone).day===day);
     const lists=store.lists.filter(l=>l.enabled);
-    const counts=lists.some(l=>l.jobs||l.remoteInternship)?store.all<{state:string;n:number}>(`SELECT json_extract(s.explanation,'$.eligibility.state') state,count(DISTINCT coalesce(json_extract(s.explanation,'$.quality.group'),p.id)) n
-      FROM scores s JOIN posts p ON p.namespace=s.namespace AND p.id=s.post_id JOIN watchlists w ON w.id=s.list_id AND w.enabled=1
-      JOIN post_sources o ON o.namespace=p.namespace AND o.post_id=p.id WHERE o.collector=? AND json_extract(s.explanation,'$.quality.filtered') IS NULL
-      AND ${freshSql('p',now,freshnessCutoff(settings.freshness,now))} GROUP BY state`,source):[];
-    return {verified:counts.find(c=>c.state==='VERIFIED')?.n??0,review:counts.find(c=>c.state==='NEEDS VERIFICATION')?.n??0,
+    const count=(view:string)=>feedTotal(feedScope(store,monitor.clock(),feedSchema.parse({view})));
+    const jobs=lists.some(l=>l.jobs||l.remoteInternship);
+    return {recommended:count('recommended'),verified:jobs?count('verified'):0,review:jobs?count('review'):0,
       saved:store.count('SELECT count(*) n FROM feedback WHERE favorite=1'),today:rows.length,priority:rows.filter(row=>row.priority).length,lists:lists.length,
       unread:store.count('SELECT count(*) n FROM notifications WHERE collector=? AND read_at IS NULL',source),status:monitor.status};
   });
@@ -285,85 +284,37 @@ export function createApi(monitor:Monitor,options:{
         'Delivery limits, cooldowns, and quiet hours'],
     };
   });
+  function feedTotal(scope:ReturnType<typeof feedScope>){
+    return store.count(`SELECT count(*) n FROM posts p LEFT JOIN authors a ON a.namespace=p.namespace AND a.id=p.author_id WHERE ${scope.checks.join(' AND ')||'1'}`,...scope.values);
+  }
   api.get('/api/v1/posts',req=>{
     monitor.expireReviews(monitor.clock());
-    const query=z.strictObject({q:z.string().max(200).default(''),source:namespaceSchema.optional(),collector:historyCollectorSchema.optional(),listId:z.uuid().optional(),
-      priority:z.enum(['silent','standard','immediate','delayed']).optional(),kind:kindSchema.optional(),sort:z.enum(['recent','score']).default('recent'),
-      view:z.enum(['all','verified','review','saved','recent']).default('all'),
-      visibility:z.enum(['visible','filtered']).default('visible'),limit:z.coerce.number().int().min(1).max(100).default(30),cursor:z.string().max(500).optional()}).parse(req.query);
-    const collector=query.collector??(query.source||query.view==='saved'?undefined:store.active.id);
+    const query=feedSchema.parse(req.query);
+    const scope=feedScope(store,monitor.clock(),query);
+    const {collector,now,lists,settings,sort,sortValues,checks,values}=scope;
+    const total=query.cursor?undefined:feedTotal(scope);
     const key=hash(JSON.stringify({...query,collector,cursor:undefined,limit:undefined})).slice(0,24);
-    const checks:string[]=[],values:unknown[]=[];
-    if(query.source){checks.push('p.namespace=?');values.push(query.source);}
-    if(collector){checks.push('EXISTS(SELECT 1 FROM post_sources o WHERE o.namespace=p.namespace AND o.post_id=p.id AND o.collector=?)');values.push(collector);}
-    if (query.q.trim()) {
-      checks.push("(instr(p.id,?)>0 OR (p.namespace='mock' AND (instr(lower(p.text),lower(?))>0 OR instr(lower(a.handle),lower(?))>0)) OR EXISTS(SELECT 1 FROM post_display d WHERE d.namespace=p.namespace AND d.post_id=p.id AND instr(lower(json_extract(d.metadata,'$.shared')),lower(?))>0))");
-      const term=query.q.trim(); values.push(term,term,term,term);
-    }
-    if (query.kind) {checks.push('p.kind=?');values.push(query.kind);}
-    if(query.view==='recent'){checks.push('p.created_at BETWEEN ? AND ?');values.push(monitor.clock()-86400000,monitor.clock()+60000);}
-    const matchChecks=['s.namespace=p.namespace','s.post_id=p.id'];
-    if (query.listId) {matchChecks.push('s.list_id=?');values.push(query.listId);}
-    if (query.priority) {matchChecks.push("json_extract(s.explanation,'$.classification')=?");values.push(query.priority);}
-    if(query.view==='verified'||query.view==='review')matchChecks.push("json_extract(s.explanation,'$.eligibility.state')='"+(query.view==='verified'?'VERIFIED':'NEEDS VERIFICATION')+"'");
-    const matches=`EXISTS(SELECT 1 FROM scores s WHERE ${matchChecks.join(' AND ')})`;
-    const now=monitor.clock(),settings=store.settings,lists=store.lists.filter(list=>list.enabled);
-    // This expression reads the effective policy at request time, so ageing never depends on a new collection.
-    const defaultCutoff=freshnessCutoff(settings.freshness,now);
-    const eligible=`EXISTS(SELECT 1 FROM scores s JOIN watchlists w ON w.id=s.list_id AND w.enabled=1 WHERE ${matchChecks.join(' AND ')}
-      AND ${freshSql('p',now,defaultCutoff)} AND json_extract(s.explanation,'$.quality.filtered') IS NULL)`;
-    const duplicateParameters=[...(query.listId?[query.listId]:[]),...(collector?[collector]:[])];
-    const duplicate=`EXISTS(SELECT 1 FROM post_quality q JOIN post_quality other ON other.namespace=q.namespace AND other.group_key=q.group_key
-      JOIN posts peer ON peer.namespace=other.namespace AND peer.id=other.post_id
-      JOIN scores ranked ON ranked.namespace=peer.namespace AND ranked.post_id=peer.id
-      JOIN scores own ON own.namespace=q.namespace AND own.post_id=q.post_id
-      JOIN watchlists w ON w.id=own.list_id AND w.enabled=1
-      JOIN watchlists related ON related.id=ranked.list_id AND related.enabled=1
-      WHERE q.namespace=p.namespace AND q.post_id=p.id AND peer.id<>p.id
-      ${query.listId?'AND own.list_id=? AND ranked.list_id=own.list_id':''}
-      AND (ranked.list_id=own.list_id OR (json_extract(ranked.explanation,'$.eligibility') IS NOT NULL AND json_extract(own.explanation,'$.eligibility') IS NOT NULL))
-      ${collector?'AND EXISTS(SELECT 1 FROM post_sources h WHERE h.namespace=peer.namespace AND h.post_id=peer.id AND h.collector=?)':''}
-      AND json_extract(ranked.explanation,'$.quality.filtered') IS NULL AND json_extract(own.explanation,'$.quality.filtered') IS NULL
-      AND json_extract(own.explanation,'$.quality.group') IS NOT NULL
-      AND ${freshSql('peer',now,defaultCutoff,'related')} AND ${freshSql('p',now,defaultCutoff)} AND json_extract(own.explanation,'$.quality.restored') IS NOT 1
-      AND (coalesce(json_extract(ranked.explanation,'$.eligibility.state')='VERIFIED',0),ranked.score,-peer.first_seen_at,peer.id)>
-          (coalesce(json_extract(own.explanation,'$.eligibility.state')='VERIFIED',0),own.score,-p.first_seen_at,p.id)
-      AND own.score=(SELECT max(os.score) FROM scores os WHERE os.namespace=p.namespace AND os.post_id=p.id
-        AND json_extract(os.explanation,'$.quality.filtered') IS NULL AND (${query.listId?1:0}=0 OR os.list_id=own.list_id)))`;
-    const supplemental=collector==='manual'?'1':collector==='hosted'?
-      "p.namespace='x' AND p.text IS NULL":null;
-    if(query.view==='saved'){
-      checks.push('EXISTS(SELECT 1 FROM feedback f WHERE f.namespace=p.namespace AND f.post_id=p.id AND f.favorite=1)');
-      if(query.listId||query.priority)checks.push(matches);
-    }else if(query.visibility==='filtered'){
-      checks.push(matches,`(NOT (${eligible}) OR ${duplicate})`);
-      if(query.listId)values.push(query.listId);
-      if(query.priority)values.push(query.priority);
-      values.push(...duplicateParameters);
-    }else if(supplemental&&query.view==='all'&&!query.listId&&!query.priority){
-      checks.push(`(${eligible} OR ((${supplemental}) AND NOT (${matches}) AND (p.created_at IS NULL OR ${defaultCutoff===null?'1':`p.created_at BETWEEN ${defaultCutoff} AND ${now+60_000}`})) OR
-        (${collector==='manual'?1:0} AND p.created_at IS NULL AND NOT EXISTS(SELECT 1 FROM scores m WHERE m.namespace=p.namespace AND m.post_id=p.id AND json_extract(m.explanation,'$.quality.filtered') NOT IN ('Published time unavailable'))))`);
-    }else checks.push(eligible);
-    if(query.visibility==='visible'&&query.view!=='saved'&&collector!=='manual'){
-      checks.push(`NOT (${duplicate})`);
-      values.push(...duplicateParameters);
-    }
-    const sort=query.sort==='score'?'coalesce((SELECT max(score) FROM scores ss WHERE ss.namespace=p.namespace AND ss.post_id=p.id),-1)':'coalesce(p.created_at,p.first_seen_at)';
     if (query.cursor) {
-      let cursor: {key:string;value:number;id:string};
-      try { cursor=z.strictObject({key:z.literal(key),value:z.number().int(),id:z.string().max(100)}).parse(JSON.parse(Buffer.from(query.cursor,'base64url').toString())); }
+      let cursor: {key:string;value:number;id:string;namespace:Post['namespace']};
+      try { cursor=z.strictObject({key:z.literal(key),value:z.number().int(),id:z.string().max(100),namespace:namespaceSchema}).parse(JSON.parse(Buffer.from(query.cursor,'base64url').toString())); }
       catch {throw new ApiError(400,'INVALID_CURSOR','This cursor does not match the feed filters.');}
-      checks.push(`(${sort},p.id)<(?,?)`);values.push(cursor.value,cursor.id);
+      checks.push(`(${sort},p.id,p.namespace)<(?,?,?)`);values.push(...sortValues,cursor.value,cursor.id,cursor.namespace);
     }
-    const rows=store.all<PostRow & {sort_value:number}>(`${postSelect.replace('SELECT p.*,','SELECT p.*,'+sort+' AS sort_value,')} WHERE ${checks.join(' AND ')} ORDER BY sort_value DESC,p.id DESC LIMIT ?`,...values,query.limit+1);
+    const rows=store.all<PostRow & {sort_value:number}>(`${postSelect.replace('SELECT p.*,','SELECT p.*,'+sort+' AS sort_value,')} WHERE ${checks.join(' AND ')} ORDER BY sort_value DESC,p.id DESC,p.namespace DESC LIMIT ?`,...sortValues,...values,query.limit+1);
     const page=rows.slice(0,query.limit),last=page.at(-1);
-    return {items:page.map(row=>{
+    return {total,items:page.map(row=>{
       const post=store.post(row,false,now);
       const scoped=post.matches.filter(match=>(!query.listId||query.listId===match.listId)&&
         (!query.priority||query.priority===match.classification));
       const active=scoped.filter(match=>lists.some(list=>list.id===match.listId));
       const fresh=active.filter(match=>isFresh(row.created_at,lists.find(list=>list.id===match.listId)?.freshness??settings.freshness,now));
-      if(query.visibility==='filtered'){
+      if(query.view==='collected'||query.view==='older'){
+        post.matches=scoped;
+        if(!scoped.length)post.filteredReason='No matching watchlist or score';
+        else if(!active.length)post.filteredReason='Matching watchlist is paused';
+        else if(!fresh.length)post.filteredReason='Outside publication window';
+        else if(fresh.every(m=>m.quality?.filtered))post.filteredReason=fresh[0].quality?.filtered;
+      }else if(query.visibility==='filtered'){
         post.matches=fresh.length?fresh:scoped;
         if(!active.length)post.filteredReason='Matching watchlist is paused';
         else if(!fresh.length)post.filteredReason=row.created_at===null?'Published time unavailable':
@@ -373,9 +324,10 @@ export function createApi(monitor:Monitor,options:{
         if(!fresh.length)post.filteredReason='Saved outside current watchlist or date limits';
         else if(fresh.every(m=>m.quality?.filtered))post.filteredReason=fresh[0].quality?.filtered;
       }else if(collector!=='manual'||query.view!=='all')post.matches=fresh.filter(match=>!match.quality?.filtered&&
-        (query.view!=='verified'||match.eligibility?.state==='VERIFIED')&&(query.view!=='review'||match.eligibility?.state==='NEEDS VERIFICATION'));
+        (query.view==='low'?!!match.eligibility?.lowConfidence:!match.eligibility?.lowConfidence)&&
+        (query.view!=='recommended'||!match.eligibility||match.eligibility.state==='VERIFIED')&&(query.view!=='verified'||match.eligibility?.state==='VERIFIED')&&(query.view!=='review'||match.eligibility?.state==='NEEDS VERIFICATION'));
       return post;
-    }),cursor:rows.length>query.limit&&last?Buffer.from(JSON.stringify({key,value:last.sort_value,id:last.id})).toString('base64url'):null};
+    }),cursor:rows.length>query.limit&&last?Buffer.from(JSON.stringify({key,value:last.sort_value,id:last.id,namespace:last.namespace})).toString('base64url'):null};
   });
   function saveManualPosts(posts:(Candidate&{media?:Post['media']|null})[],kind:'user-shared'|'manual-import',now:number){
     const lists=store.lists.filter(list=>list.enabled);
@@ -469,7 +421,7 @@ export function createApi(monitor:Monitor,options:{
   });
   api.put('/api/v1/posts/:namespace/:id/listing-review',req=>{
     const {namespace,id}=itemParams.parse(req.params),row=store.row(namespace,id);
-    if(namespace!=='x'||!row?.text||!store.matches(namespace,id).some(match=>match.eligibility))throw missing();
+    if(namespace==='mock'||!row?.text||!store.matches(namespace,id).some(match=>match.eligibility))throw missing();
     const input=z.union([z.strictObject({clear:z.literal(true)}),z.strictObject({
       text:z.string().max(25_000),source:z.url({protocol:/^https$/}).max(1500),confirmed:z.literal(true),
       decision:z.enum(['verified','office','country','closed','pay','experience','education']),
@@ -477,7 +429,7 @@ export function createApi(monitor:Monitor,options:{
       employer:z.string().trim().max(100).optional(),role:z.string().trim().max(100).optional(),
       fixedBase:z.number().positive().max(100_000_000).optional(),monthly:z.number().positive().max(100_000_000).optional(),deadline:z.number().int().positive().max(8640000000000000).optional()
     })]).parse(req.body);
-    if('clear' in input)monitor.reviewListing(id,null);
+    if('clear' in input)monitor.reviewListing(id,null,namespace);
     else{
       const now=monitor.clock(),source=listingAddress(input.source);
       if(input.text!==row.text)throw new ApiError(409,'CHANGED','Reload the post before verifying this vacancy.');
@@ -493,7 +445,7 @@ export function createApi(monitor:Monitor,options:{
         match.eligibility.validUntil!==undefined&&match.eligibility.state!=='VERIFIED'&&match.eligibility.validUntil<=now))
         throw new ApiError(400,'INELIGIBLE','Check the role, publication age, deadline, eligibility and fixed pay for the selected period.');
       monitor.reviewListing(id,{decision:input.decision,checkedAt:now,hash:hash(normalize(row.text)),source,
-        listId:list.id,revision:list.revision,role:input.role,employer:input.employer,monthly:input.monthly,fixedBase:input.fixedBase,deadline:input.deadline});
+        listId:list.id,revision:list.revision,role:input.role,employer:input.employer,monthly:input.monthly,fixedBase:input.fixedBase,deadline:input.deadline},namespace);
     }
     return {saved:true};
   });
@@ -551,6 +503,16 @@ export function createApi(monitor:Monitor,options:{
     lastNotificationTest=now;
     return {result:await monitor.notify({title:'Smart Monitor · Test',message:'Check that this notification appeared on your system.'})};
   });
+  api.post('/api/v1/learning/reset',()=>{
+    store.db.transaction(()=>{
+      const now=monitor.clock();
+      store.set('learning:reset',now);
+      store.run("UPDATE author_quality SET stats=json_set(stats,'$.useful',0,'$.reported',0)");
+      monitor.rerankStored();
+    })();
+    monitor.signal('posts.changed','overview.changed');
+    return {reset:true};
+  });
   api.get('/api/v1/settings',()=>({...store.settings,revision:store.revision('preferences')}));
   api.patch('/api/v1/settings',req=>{
     revision(req,store.revision('preferences'));
@@ -576,7 +538,7 @@ export function createApi(monitor:Monitor,options:{
         }
       }
       store.set('preferences',preferences);
-      if(JSON.stringify(previous.weights)!==JSON.stringify(preferences.weights)||JSON.stringify(previous.importantTerms)!==JSON.stringify(preferences.importantTerms)||
+      if(previous.contextualRanking!==preferences.contextualRanking||JSON.stringify(previous.weights)!==JSON.stringify(preferences.weights)||JSON.stringify(previous.importantTerms)!==JSON.stringify(preferences.importantTerms)||
         JSON.stringify(previous.freshness)!==JSON.stringify(preferences.freshness)||JSON.stringify(previous.quality)!==JSON.stringify(preferences.quality))
         monitor.rerankStored();
     })();
@@ -596,8 +558,12 @@ export function createApi(monitor:Monitor,options:{
       const supported=row.id!=='session'||(!!session&&session.status!=='Unsupported');
       const pythonWorker=worker?.status==='Ready'?`Ready for ${supported?'live collection':'local imports'} (twscrape ${worker.version})`:worker?.status;
       const postCount=store.count(`SELECT count(*) n FROM post_sources s JOIN posts p ON p.namespace=s.namespace AND p.id=s.post_id
-        WHERE s.collector=? AND (?<>'session' OR (p.observation NOT LIKE 'user-shared:%' AND p.observation NOT LIKE 'manual:%'))`,row.id,row.id);
+        WHERE s.collector=?`,row.id);
       return {
+        ...(row.id==='ashby'?{directory:directory(store).map(b=>{
+          const {last,error,listed}=scan(store,b);
+          return {...b,last,error,listed};
+        })}:{}),
         id:row.id,active:!!row.active,configured:supported&&!!row.configured,status:session?.status??row.status,error:supported?row.error_code:null,
         lastSuccess:row.last_success_at,nextDue:row.active&&supported?status.nextDue:null,postCount,gap:row.gap,coverage:store.coverage(row.id),capabilities:[...(monitor.sources.get(row.id)?.capabilities??[])],
         ...(browser?{browser:{...browser,available:!!options.browserAccount},account:browser.status==='Connected'?browser.handle:null,pythonWorker,accounts,
@@ -606,6 +572,15 @@ export function createApi(monitor:Monitor,options:{
           manualPosts:store.count("SELECT count(*) n FROM post_sources WHERE collector='manual'")}:{}),
       };
     });
+  });
+  api.put('/api/v1/sources/ashby/directory',req=>{
+    const entries=z.array(employerBoard).max(150).parse(req.body);
+    if(new Set(entries.map(b=>boardId(b).toLowerCase())).size!==entries.length)
+      throw new ApiError(400,'DUPLICATE','This employer board already exists.');
+    if(store.active.id==='ashby')monitor.invalidate();
+    store.set('boards:directory',entries);
+    monitor.signal('source.changed');
+    return {saved:true};
   });
   api.put('/api/v1/sources/session/permission',async req=>{
     if(!options.collectionPermission)throw missing();
@@ -684,12 +659,14 @@ export function createApi(monitor:Monitor,options:{
     const {id}=slotParams.parse(req.params),{enabled}=z.strictObject({enabled:z.boolean()}).parse(req.body);
     monitor.invalidate();
     accounts().enable(id,enabled);
+    if(!enabled)options.twscrape?.close?.(id);
     monitor.wake();
     return {enabled};
   });
   api.post('/api/v1/accounts/:id/browser',async req=>{
     const {id}=slotParams.parse(req.params),action=browserActionSchema.parse(req.body);
     if(action.action==='disconnect')monitor.invalidate();
+    if(action.action==='disconnect')options.twscrape?.close?.(id);
     try{return await accounts().browser(id,action);}
     finally{monitor.wake();}
   });
@@ -703,6 +680,7 @@ export function createApi(monitor:Monitor,options:{
     const {id}=slotParams.parse(req.params);
     z.strictObject({confirm:z.literal(true)}).parse(req.body);
     monitor.invalidate();
+    options.twscrape?.close?.(id);
     try{await accounts().remove(id);}
     finally{monitor.wake();}
     monitor.signal('watchlists.changed','posts.changed');

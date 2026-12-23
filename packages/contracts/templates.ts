@@ -3,15 +3,15 @@ import {suggestedRelatedTerms} from './related-terms';
 
 type Starter={name:string;profile:QualityPolicy['profile'];terms:string[];exclude:string[];hours:number;intent?:SearchIntent};
 export const templates:Starter[]=[
-  {name:'Internships',profile:'Jobs and internships',terms:['internship','paid fellowship'],exclude:['interview prep'],hours:48},
-  {name:'Software Engineering Jobs',profile:'Jobs and internships',terms:['software engineer','SWE','SDE','backend engineer','frontend engineer'],exclude:['interview prep'],hours:72},
+  {name:'Internships',profile:'Jobs and internships',terms:['internship','paid fellowship','intern opening'],exclude:['interview prep'],hours:48},
+  {name:'Software Engineering Jobs',profile:'Jobs and internships',terms:['software engineer','SWE','SDE','backend engineer','frontend engineer','full stack engineer','platform engineer'],exclude:['interview prep'],hours:72},
   {name:'Remote Jobs',profile:'Jobs and internships',terms:['remote','work from home','distributed team','work from anywhere'],exclude:['office only'],hours:72},
-  {name:'AI and Machine Learning',profile:'Technology and software',terms:['artificial intelligence','machine learning','LLM','inference'],exclude:['prompt pack'],hours:48},
-  {name:'Technology News',profile:'News and announcements',terms:['semiconductor','cloud','cybersecurity','software'],exclude:['sponsored'],hours:24},
-  {name:'Open Source',profile:'Technology and software',terms:['open source','GitHub','maintainer'],exclude:['star for star'],hours:72},
-  {name:'Startup and Product Launches',profile:'Product launches',terms:['launch','shipped','now live','public beta'],exclude:['giveaway'],hours:48},
+  {name:'AI and Machine Learning',profile:'Technology and software',terms:['artificial intelligence','machine learning','LLM','inference','fine-tuning','model evaluation'],exclude:['prompt pack'],hours:48},
+  {name:'Technology News',profile:'News and announcements',terms:['semiconductor','cloud','cybersecurity','software','data center','chipmaker'],exclude:['sponsored'],hours:24},
+  {name:'Open Source',profile:'Technology and software',terms:['open source','GitHub','maintainer','contributor','release notes'],exclude:['star for star'],hours:72},
+  {name:'Startup and Product Launches',profile:'Product launches',terms:['launch','shipped','now live','public beta','general availability','early access'],exclude:['giveaway'],hours:48},
   {name:'Developer Tools',profile:'Technology and software',terms:['developer tools','CLI','SDK','debugger','IDE'],exclude:['coupon'],hours:72},
-  {name:'Research',profile:'Research and education',terms:['preprint','study','research','paper'],exclude:['essay writing service'],hours:168},
+  {name:'Research',profile:'Research and education',terms:['preprint','study','research','paper','replication','arXiv'],exclude:['essay writing service'],hours:168},
   {name:'Custom Watchlist',profile:'General monitoring',terms:[],exclude:[],hours:24}
 ];
 export const internshipRoles=['Software engineering','Frontend','Backend','Full stack','AI','Machine learning','DevOps','Infrastructure','Data science'];

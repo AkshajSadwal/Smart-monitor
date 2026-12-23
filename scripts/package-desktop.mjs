@@ -8,6 +8,11 @@ import {stageWindowsPython} from './windows-python.mjs';
 
 const root=fileURLToPath(new URL('..',import.meta.url));
 const local=join(root,'.local');
+// Some packaging tools expand braces in absolute ignore paths. Fail closed
+// until their glob dependencies handle literal braces consistently.
+const output=resolve(root,process.env.MONITOR_DESKTOP_RELEASE??'release');
+if([root,output,process.cwd()].some(path=>/[{}]/.test(path)))
+  throw new Error('Choose a build directory and output path without braces.');
 const verifyOnly=process.argv.includes('--verify-stage');
 mkdirSync(local,{recursive:true});
 const stage=mkdtempSync(join(local,'desktop-build-'));
@@ -24,7 +29,7 @@ metadata.name='smart-monitor';
 metadata.build.electronVersion=electron;
 metadata.build.npmRebuild=false;
 if(process.argv.includes('--require-signing'))metadata.build.forceCodeSigning=true;
-metadata.build.directories.output=resolve(root,process.env.MONITOR_DESKTOP_RELEASE??'release');
+metadata.build.directories.output=output;
 const desktopFiles=metadata.build.files.filter(file=>typeof file==='string');
 metadata.build.files=[...desktopFiles,'!node_modules{,/**/*}'];
 metadata.build.extraResources=[{from:'web',to:'web'},{from:'worker',to:'service'},{from:'node_modules',to:'service/node_modules'},{from:'runtime',to:'runtime'}];
@@ -33,6 +38,7 @@ metadata.build.win.icon='app.ico';
 const rootManifest=JSON.parse(readFileSync(join(root,'package.json'),'utf8'));
 if(metadata.version!==rootManifest.version)throw new Error('Desktop and application versions must agree.');
 metadata.allowScripts=rootManifest.allowScripts;
+metadata.overrides={'electron-updater':rootManifest.overrides['electron-updater'],'glob@14':rootManifest.overrides['glob@14']};
 writeFileSync(join(stage,'package.json'),JSON.stringify(metadata,null,2));
 for(const file of [...desktopFiles.filter(file=>file!=='package.json'),'installer.nsh'])
   copyFileSync(join(root,'apps','desktop',file),join(stage,file));

@@ -173,7 +173,13 @@ const migrations = [
 
 export const hash = (value:string) => createHash('sha256').update(value).digest('hex');
 export const json = <T>(value:string):T => JSON.parse(value);
-export const canonicalUrl = (source:string,id:string|null) => source==='x' && id && /^\d{1,25}$/.test(id) ? `https://x.com/i/web/status/${id}` : null;
+export const canonicalUrl = (source:string,id:string|null) =>
+  source==='ashby' && id && /^gh_[a-zA-Z0-9-]{1,40}_\d{1,16}$/.test(id)
+    ? 'https://job-boards.greenhouse.io/'+id.slice(3).replace('_','/jobs/') :
+  source==='ashby' && id && /^lv_[a-zA-Z0-9-]{1,40}_[a-f0-9-]{36}$/.test(id)
+    ? 'https://jobs.lever.co/'+id.slice(3).replace('_','/')+'/apply' :
+  source==='ashby' && id && /^[a-zA-Z0-9-]{1,40}_[a-f0-9-]{36}$/.test(id)
+  ? 'https://jobs.ashbyhq.com/'+id.replace('_','/')+'/application' : source==='x' && id && /^\d{1,25}$/.test(id) ? `https://x.com/i/web/status/${id}` : null;
 export type PostRow = {namespace:Source;id:string;canonical_id:string;text:string|null;author_id:string|null;handle:string|null;display_name:string|null;language:string|null;created_at:number|null;first_seen_at:number;last_seen_at:number;kind:Candidate['kind'];observation:string;metrics_json:string;verified_at:number|null};
 type ListRow = {id:string;name:string;created_at:number;updated_at:number;revision:number;rule_json:string;matches:number};
 export type SourceRow = {id:CollectorId;active:number;configured:number;generation:number;status:string;last_success_at:number|null;error_code:string|null;gap:string|null;vault_ref:string|null;account_id:string|null};
@@ -209,6 +215,7 @@ export class Store {
       if(backup&&existsSync(backup)){
         try{rmSync(backup);}catch{ /* A completed migration is still usable if Windows holds the backup open. */ }
       }
+      this.run("INSERT OR IGNORE INTO data_sources(id,active,configured,status) VALUES ('ashby',0,1,'Ready')");
       this.run("UPDATE notifications SET dispatch_state='unknown' WHERE dispatch_state='started'");
     } catch (error) {
       this.db.close();
@@ -224,7 +231,7 @@ export class Store {
   set(key:string,value:unknown) {this.run('INSERT INTO settings VALUES (?,?,1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json,revision=revision+1',key,JSON.stringify(value));}
   get settings():Settings {return {...defaults,...this.value<Partial<Settings>>('preferences',{})};}
   get paused() {return this.value('paused',true);}
-  get sources() {return this.all<SourceRow>("SELECT * FROM data_sources WHERE id IN ('session','mock') ORDER BY id");}
+  get sources() {return this.all<SourceRow>("SELECT * FROM data_sources WHERE id IN ('session','mock','ashby') ORDER BY id");}
   get active() {return this.get<SourceRow>('SELECT * FROM data_sources WHERE active=1')!;}
   get localAccounts(){return this.all<{id:string;enabled:number;created_at:number}>('SELECT * FROM local_accounts ORDER BY created_at,id');}
   accountIdentity(slot:string){return slot==='default'?this.sources.find(row=>row.id==='session')?.account_id??null:this.value<string|null>('account:'+slot+':identity',null);}
@@ -238,7 +245,7 @@ export class Store {
   }
   coverage(id:CollectorId) {
     const saved=this.value<CollectionCoverage|null>('coverage:'+id,null);
-    return {lastAttempt:saved?.lastAttempt??null,pages:saved?.pages??0,posts:saved?.posts??0,oldest:saved?.oldest??null,newest:saved?.newest??null};
+    return {...saved,lastAttempt:saved?.lastAttempt??null,pages:saved?.pages??0,posts:saved?.posts??0,oldest:saved?.oldest??null,newest:saved?.newest??null};
   }
   changeCoverage(id:CollectorId,update:Partial<CollectionCoverage>) {
     this.set('coverage:'+id,{...this.coverage(id),...update});
@@ -291,12 +298,12 @@ export class Store {
     const stale=source==='x'&&now!==undefined&&row.verified_at!==null&&row.verified_at<now-24*60*60_000;
     const provenance=this.all<{collector:HistoryCollectorId}>('SELECT collector FROM post_sources WHERE namespace=? AND post_id=? ORDER BY observed_at DESC,collector',source,id).map(value=>value.collector);
     const local=source==='x'&&row.verified_at!==null&&!stale&&provenance.includes('session')&&p.observation.startsWith('website:twscrape:');
-    return {namespace:source,id,canonicalId:p.canonicalId,text:source==='mock'?p.text:preview??(local&&p.text?p.text:null),
-      preview:source==='mock'?'simulation':preview?display?.manual??'user-shared':local?'local-collection':stale?'stale':p.text?'metadata':'unresolved',
-      authorId:p.authorId,handle:source==='mock'||preview||local?p.handle:null,
-      displayName:source==='mock'?p.displayName:display?.displayName??(local?p.displayName:null),
+    return {namespace:source,id,canonicalId:p.canonicalId,text:source!=='x'?p.text:preview??(local&&p.text?p.text:null),
+      preview:source==='ashby'?'job-listing':source==='mock'?'simulation':preview?display?.manual??'user-shared':local?'local-collection':stale?'stale':p.text?'metadata':'unresolved',
+      authorId:p.authorId,handle:source!=='x'||preview||local?p.handle:null,
+      displayName:source!=='x'?p.displayName:display?.displayName??(local?p.displayName:null),
       language:stale?null:p.language,createdAt:stale?null:p.createdAt,kind:stale?'unknown':p.kind,metrics:stale?unknownMetrics:p.metrics,observedAt:p.observedAt,
-      simulated:source==='mock',firstSeenAt:row.first_seen_at,originalUrl:canonicalUrl(source,id),
+      simulated:source==='mock',firstSeenAt:row.first_seen_at,originalUrl:source==='ashby'&&p.observation.startsWith('withdrawn:')?null:canonicalUrl(source,id),
       collector:provenance[0],...(detail?{provenance}:{}),...((preview||local)&&display?.media?{media:display.media}:{}),
       ...(detail&&source==='x'?{otherSources:this.all<{id:string}>(`SELECT other.post_id id FROM post_quality q
         JOIN post_quality other ON other.namespace=q.namespace AND other.group_key=q.group_key

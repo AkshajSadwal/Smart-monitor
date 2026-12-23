@@ -126,8 +126,9 @@ export class LocalAccounts implements Collector {
     if(!this.capabilities.length)return this.session('default').state;
     const accounts=this.active();
     const states=accounts.map(({id})=>this.collectionState(id));
-    const connected=accounts.find(({id})=>this.allowed(id)<=this.clock());
-    if(connected)return this.session(connected.id).state;
+    // Elapsed backoff permits a retry. It doesn't turn a failed search into a successful one.
+    const ready=states.filter((_,i)=>this.allowed(accounts[i].id)<=this.clock());
+    if(ready.length)return ready.find(s=>s.status==='Collecting')??ready.find(s=>s.status==='Connected')??ready[0];
     if(!accounts.length&&this.capabilities.length)return {status:'Disconnected' as const};
     return states.find(state=>state.status==='Collecting')??states.find(state=>state.status==='Rate limited')??
       states.find(state=>state.status==='Restricted'||state.status==='Verification required'||state.status==='Session expired')??

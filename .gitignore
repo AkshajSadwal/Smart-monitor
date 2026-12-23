@@ -133,3 +133,11 @@ private-tracker*.*
 *.sqlite-backup
 *.tmp
 *.temp
+
+# Internal project notes and local thread graphics
+/GOALS.md
+/PLAN.md
+/PLANS.md
+/PROGRESS.md
+/DEVELOPMENT-NOTES.md
+/x-thread-assets/

@@ -38,7 +38,7 @@ function candidate(item:Candidate,now=Date.now()){
 
 type Credentials=(signal:AbortSignal)=>Promise<CollectionCredentials>;
 export function twscrapeDriver(worker:Pick<TwscrapeWorker,'live'>,db:string,credentials:Credentials,
-  permission?:()=>AbortSignal|undefined):AuthorizedWebsiteDriver{
+  permission?:()=>AbortSignal|undefined,slot?:string):AuthorizedWebsiteDriver{
   async function desktopSession(signal:AbortSignal){
     const session=await credentials(signal).catch(()=>{signal.throwIfAborted();return null;});
     if(!session)return {failure:{status:503,reason:'desktop-unavailable'} as const};
@@ -51,7 +51,7 @@ export function twscrapeDriver(worker:Pick<TwscrapeWorker,'live'>,db:string,cred
   async function request(operation:string,session:Extract<CollectionCredentials,{status:'Connected'}>,options:object,signal:AbortSignal):Promise<LiveReply>{
     signal.throwIfAborted();
     const {handle,authToken,csrfToken}=session;
-    return worker.live(operation,db,{handle,authToken,csrfToken},options,signal).catch(()=>{
+    return worker.live(operation,db,{handle,authToken,csrfToken},options,signal,slot).catch(()=>{
       signal.throwIfAborted();
       return {status:503,reason:'worker-unavailable'};
     });
@@ -83,6 +83,7 @@ export function twscrapeDriver(worker:Pick<TwscrapeWorker,'live'>,db:string,cred
   }
   function response(result:Attempt,body?:object){
     const headers=new Headers();
+    if(result.pages)headers.set('x-monitor-pages',JSON.stringify(result.pages));
     if(result.retryAt)headers.set('x-rate-limit-reset',String(Math.ceil(result.retryAt/1000)));
     if(result.reason)headers.set(collectionReasonHeader,result.reason);
     return body?Response.json(body,{status:result.status,headers}):new Response(null,{status:result.status,headers});
@@ -108,8 +109,9 @@ export function twscrapeDriver(worker:Pick<TwscrapeWorker,'live'>,db:string,cred
       const accountId=await verifyProfile(session,signal);
       return {handle,expiresAt,accountId,opaqueGrant:JSON.stringify([fingerprint,accountId])};
     },
-    async search(grant,lists,cursor,signal,since,renew){
-      const queries=queryBatches(lists);
+    incremental:!!slot,
+    async search(grant,lists,cursor,signal,since,renew,planned){
+      const queries=planned?[planned]:queryBatches(lists);
       if(!queries.length)return Response.json({items:[],next:null});
       const index=cursor!==null&&/^\d{1,6}$/.test(cursor)&&+cursor<queries.length?+cursor:0;
       const query=since===undefined?queries[index]:`(${queries[index]}) since:${new Date(since).toISOString().slice(0,10)}`;

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.4.0
+
+- Added account-isolated worker reuse, bounded search batches, incremental checkpoints and collection breakdowns. Search attempts remain subject to consent, upstream restrictions and rolling request limits.
+- Added a retained-posts view, scoped feed sorting, matching totals, optional local context scoring and a reset for learned preferences.
+- Improved handling of hiring roundups, negation, location restrictions, applicant posts, compensation and duplicate announcements. Archived text and previews remain subject to the existing retention policy.
+
 ## 0.3.0
 
 - Added ten editable watchlist starters, with role selection, work arrangements, pay periods and optional vacancy requirements.

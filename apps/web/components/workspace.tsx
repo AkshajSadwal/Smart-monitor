@@ -9,7 +9,7 @@ import {authenticate,label,monitoringLabel,nextCollection,request,statusTone,tim
 import {ListingReview,Opportunity,QuickActions} from './opportunities';
 import {Mascot} from './mascot/mascot';
 import {Watchlists} from './watchlists';
-import {CoverageFields,RequestUsageFields,SettingsPage,SourcesPage} from './preferences';
+import {SettingsPage,SourcesPage} from './preferences';
 
 export type Page='overview'|'watchlists'|'feed'|'notifications'|'sources'|'settings';
 const nav=[
@@ -30,7 +30,7 @@ const title={
 };
 export type ProfileSettings=Settings & {revision:number};
 type Base={overview:Overview;lists:Watchlist[];settings:ProfileSettings;sources:SourceInfo[]};
-type PageData<T>={items:T[];cursor?:string|null};
+type PageData<T>={total?:number;items:T[];cursor?:string|null};
 export function Workspace({page}:{page:Page}) {
   const [base,setBase]=useState<Base|null>(null),[error,setError]=useState(''),[notice,setNotice]=useState('');
   const [updates,setUpdates]=useState(0),[connected,setConnected]=useState(true),[menu,setMenu]=useState(false);
@@ -48,7 +48,7 @@ export function Workspace({page}:{page:Page}) {
   useEffect(()=>{
     let disposed=false, stream:EventSource|undefined,debounce:ReturnType<typeof setTimeout>;
     const query=new URLSearchParams(location.search),post=query.get('post');
-    if(post) setDetail({id:post,source:query.get('source')==='x'?'x':'mock'});
+    if(post) setDetail({id:post,source:query.get('source')==='x'?'x':query.get('source')==='ashby'?'ashby':'mock'});
     void authenticate().then(async()=>{
       if(disposed) return;
       await refresh();
@@ -122,7 +122,7 @@ export function Workspace({page}:{page:Page}) {
         {base&&page==='feed'&&<Feed source={base.overview.status.source} lists={base.lists} updates={updates} open={open} run={run} busy={busy}/>}
         {base&&page==='notifications'&&<Notifications source={base.overview.status.source} updates={updates} run={run} open={open} busy={busy}/>}
         {base&&page==='sources'&&<SourcesPage sources={base.sources} monitor={base.overview.status} reduced={base.settings.reduceMotion} run={run} busy={busy}/>}
-        {base&&page==='settings'&&<SettingsPage settings={base.settings} run={run} busy={busy} localX={base.overview.status.source==='session'}/>}
+        {base&&page==='settings'&&<SettingsPage localSource={base.sources.find(s=>s.id==='session')} settings={base.settings} run={run} busy={busy} localX={base.overview.status.source==='session'}/>}
       </div>
     </main>
     {base&&detail&&<PostDetail lists={base.lists} key={detail.source+':'+detail.id} selection={detail} embeds={base.settings.officialEmbeds} onClose={close} run={run}/>}
@@ -144,7 +144,7 @@ function Dashboard({base,updates,open,celebrate,run,busy}:{run:Run;busy:boolean;
     return ()=>{active=false;};
   },[status.source,updates]);
   const jobs=base.lists.some(l=>l.jobs&&l.enabled);
-  const stats=[{name:'New today',value:o.today,icon:Activity,path:'/feed/'},
+  const stats=[{name:'Recommended',value:o.recommended,icon:Activity,path:'/feed/?view=recommended'},
     jobs?{name:'Verified',value:o.verified,icon:Zap,path:'/feed/?view=verified'}:{name:'High priority today',value:o.priority,icon:Zap,path:'/feed/?priority=immediate'},
     jobs?{name:'Needs verification',value:o.review,icon:Target,path:'/feed/?view=review'}:{name:'Active watchlists',value:o.lists,icon:Target,path:'/watchlists/'},
     {name:'Saved',value:o.saved,icon:Bookmark,path:'/feed/?view=saved'}];
@@ -174,9 +174,9 @@ function Dashboard({base,updates,open,celebrate,run,busy}:{run:Run;busy:boolean;
           <details className="explain"><summary>Collection details</summary>
           <dl className="fields"><div><dt>State</dt><dd>{monitoringLabel(status)}</dd></div><div><dt>Last collection success</dt><dd>{timestamp(status.lastSuccess)}</dd></div>
             <div><dt>Next scheduled collection</dt><dd>{nextCollection(status.nextDue,status.status==='Collecting',usage?.heldUntil)}</dd></div>
-            <div><dt>Interval</dt><dd>{status.intervalSeconds} sec</dd></div><RequestUsageFields usage={usage}/>
+            <div><dt>Interval</dt><dd>{status.intervalSeconds/60} min</dd></div>
           </dl>
-          <CoverageFields coverage={status.coverage}/></details>
+          </details>
           {status.error&&<p className="warning">{status.error}</p>}{status.gap&&<p className="warning">{status.gap}</p>}
           <Link className="text-link" href="/sources/">Source details <ArrowRight size={15}/></Link>
         </section>
@@ -219,13 +219,13 @@ function PostRow({post,open,restore,run,busy}:{post:Post;run:Run;busy:boolean;op
     </button>
     <div className="post-actions">
       <QuickActions post={post} run={run} busy={busy}/>
-      {post.originalUrl&&<a className="button" href={post.originalUrl} target="_blank" rel="noreferrer">Open on X <ExternalLink size={15}/></a>}
+      {post.originalUrl&&<a className="button" href={post.originalUrl} target="_blank" rel="noreferrer">{post.namespace==='ashby'?'Open application':'Open on X'} <ExternalLink size={15}/></a>}
       {restore&&match?.eligibility?.state!=='REJECTED'&&<button className="button" onClick={restore}>Restore to feed</button>}
     </div>
   </article>;
 }
-const views={all:'All results',verified:'Verified',review:'Needs verification',saved:'Saved',recent:'Last 24 hours'};
-const blankFilters={view:'all',q:'',listId:'',priority:'',kind:'',sort:'recent',visibility:'visible'};
+const views={recommended:'Recommended',review:'Needs verification',low:'Low confidence',saved:'Saved',older:'Older listings',collected:'All collected posts',all:'All results',verified:'Verified',recent:'Last 24 hours'};
+const blankFilters={view:'all',q:'',listId:'',priority:'',kind:'',sort:'score',visibility:'visible'};
 function HistorySourceFilter({value,change,all}:{all?:boolean;value:HistoryCollectorId|'';change:(value:HistoryCollectorId|'')=>void}) {
   return <label>Source<select value={value} onChange={event=>change(event.target.value as HistoryCollectorId|'')}>
     <option value="">{all?'All sources':'Active source'}</option>{Object.entries(collectorLabel).map(([id,label])=><option key={id} value={id}>{label}</option>)}
@@ -236,10 +236,12 @@ function Feed({source,lists,updates,open,run,busy}:{source:CollectorId;lists:Wat
   const [sourceFilter,setSourceFilter]=useState<HistoryCollectorId|''>('');
   useEffect(()=>{
     const params=new URLSearchParams(window.location.search),view=params.get('view');
+    if(params.get('collector')==='ashby')setSourceFilter('ashby');
     if(params.get('collector')==='manual')setSourceFilter('manual');
     if(view&&Object.hasOwn(views,view))setFilters({...blankFilters,view});
     if(params.get('priority')==='immediate')setFilters({...blankFilters,priority:'immediate'});
   },[]);
+  const [total,setTotal]=useState(0);
   const [pending,setPending]=useState<PageData<Post>|null>(null),[error,setError]=useState(''),[generation,setGeneration]=useState(0);
   const [loading,setLoading]=useState(true);
   const selected=sourceFilter||source;
@@ -256,6 +258,11 @@ function Feed({source,lists,updates,open,run,busy}:{source:CollectorId;lists:Wat
     const timer=setTimeout(()=>{
       void request<PageData<Post>>('/posts?'+query+'&limit='+(changed?30:Math.min(100,Math.max(30,shown.current.length)))).then(result=>{
         if(!active)return;
+        if(result.total!==undefined)setTotal(result.total);
+        if(!changed&&shown.current.length>100){
+          if(result.total!==shown.current.length||result.items.some((p,i)=>p.id!==shown.current[i]?.id))setPending(result);
+          return;
+        }
         queryRef.current=query;
         setError('');
         if(changed||!shown.current.length) {shown.current=result.items;setItems(result.items);setCursor(result.cursor??null);setPending(null);}
@@ -274,30 +281,32 @@ function Feed({source,lists,updates,open,run,busy}:{source:CollectorId;lists:Wat
   const more=async()=>{
     try {
       const next=await request<PageData<Post>>('/posts?'+query+'&cursor='+encodeURIComponent(cursor??''));
-      const merged=[...new Map([...shown.current,...next.items].map(p=>[p.id,p])).values()];
+      if(queryRef.current!==query)return;
+      const merged=[...new Map([...shown.current,...next.items].map(p=>[p.namespace+p.id,p])).values()];
       shown.current=merged;setItems(merged);setCursor(next.cursor??null);
     } catch(error){setError((error as Error).message);setGeneration(n=>n+1);}
   };
   return <section className="panel">
     <div className="feed-tabs" role="group" aria-label="View results">
-      {Object.entries(views).map(([view,name])=><button key={view} aria-pressed={filters.view===view&&filters.visibility==='visible'} onClick={()=>{
+      {Object.entries(views).filter(([key])=>key!=='older'||selected==='ashby').map(([view,name])=><button key={view} aria-pressed={filters.view===view&&filters.visibility==='visible'} onClick={()=>{
         if(view!==filters.view||filters.visibility!=='visible')setLoading(true);
-        setFilters({...blankFilters,view});
+        setFilters({...blankFilters,view,sort:view==='collected'?'recent':'score'});
       }}>{name}</button>)}
     </div>
     <div className="toolbar">
-      <label className="grow">Search<input value={filters.q} onChange={e=>setFilters({...filters,q:e.target.value})} maxLength={200} placeholder={selected==='mock'?'Post text or author':'Post ID or saved excerpt'}/></label>
+      <label className="grow">Search<input value={filters.q} onChange={e=>setFilters({...filters,q:e.target.value})} maxLength={200} placeholder={selected==='mock'||selected==='ashby'?'Post text or author':'Post ID or saved excerpt'}/></label>
       <HistorySourceFilter all={filters.view==='saved'} value={sourceFilter} change={setSourceFilter}/>
-      <label>Show<select value={filters.visibility} onChange={e=>{setFilters({...filters,view:'all',visibility:e.target.value});setLoading(true);}}>
+      {filters.view!=='older'&&filters.view!=='collected'&&<label>Show<select value={filters.visibility} onChange={e=>{setFilters({...filters,view:'all',visibility:e.target.value});setLoading(true);}}>
         <option value="visible">Matching posts</option><option value="filtered">Filtered posts</option>
-      </select></label>
+      </select></label>}
       <label>Watchlist<select value={filters.listId} onChange={e=>setFilters({...filters,listId:e.target.value})}><option value="">All watchlists</option>{lists.map(l=><option value={l.id} key={l.id}>{l.name}</option>)}</select></label>
       <details className="more-filters"><summary>More filters</summary><label>Priority<select value={filters.priority} onChange={e=>setFilters({...filters,priority:e.target.value})}><option value="">All priorities</option>{['immediate','standard','delayed','silent'].map(s=><option key={s} value={s}>{label(s)}</option>)}</select></label>
       <label>Post kind<select value={filters.kind} onChange={e=>setFilters({...filters,kind:e.target.value})}><option value="">All kinds</option>{['original','reply','repost','quote','unknown'].map(s=><option key={s} value={s}>{s}</option>)}</select></label>
       <label>Sort<select value={filters.sort} onChange={e=>setFilters({...filters,sort:e.target.value})}><option value="recent">Most recent</option><option value="score">Best match</option></select></label></details>
     </div>
     {error&&<div className="banner error">{error}</div>}
-    {pending&&<button className="button update" onClick={()=>{shown.current=pending.items;setItems(pending.items);setCursor(pending.cursor??null);setPending(null);}}>Show {pending.items.filter(p=>!shown.current.some(s=>s.id===p.id)).length} new posts</button>}
+    {!loading&&!error&&<p className="subtle" role="status">{items.length} of {total} posts{filters.view==='older'?' · Last seen on a public board outside the publication window. Recheck availability before applying.':filters.view==='low'?' · Weak or conflicting evidence. Verify the role and terms before applying.':filters.view==='collected'?' · Includes filtered and unranked records. Expired previews stay hidden.':''}</p>}
+    {pending&&<button className="button update" onClick={()=>{shown.current=pending.items;setItems(pending.items);setCursor(pending.cursor??null);setPending(null);}}>Refresh results ({total})</button>}
     {loading?<p role="status" className="subtle">Loading posts…</p>:items.length?<div className="post-list">{items.map(post=><PostRow run={run} busy={busy} key={post.namespace+post.id} post={post} open={open}
       restore={!busy&&filters.visibility==='filtered'&&post.feedback.rating!=='irrelevant'&&post.filteredReason&&!['Published time unavailable','Older than your selected date limit','Publication time is in the future','Matching watchlist is paused','Closed applications','Author muted','Collected under another X account'].includes(post.filteredReason)?
         ()=>void run(()=>request(`/posts/${post.namespace}/${post.id}/restore`,'PUT',{restored:true}),'Post restored to the feed.'):undefined}/>)}</div>:
@@ -346,7 +355,7 @@ function Notifications({source,updates,run,open,busy}:{source:CollectorId;update
       <div><strong>{a.reason}</strong><div className="subtle">{a.reason.startsWith('Obsolete')?'Archived alert':<>{label(a.kind)}</>} · {timestamp(a.decisionAt)}{a.namespace==='mock'?' · Simulated':''}</div>
         {a.kind==='digest'?<div className="actions">{a.entries?.map(entry=><button className="button" key={entry.id} onClick={()=>{void run(()=>mark(a,true));open(entry);}}>{entry.title}</button>)}</div>:<small>{label(a.dispatchState)}</small>}
       </div>
-      <div className="actions">{a.originalUrl?<a className="button" href={a.originalUrl} target="_blank" rel="noreferrer" onClick={()=>void run(()=>mark(a,true))}>Open on X <ExternalLink size={15}/></a>:
+      <div className="actions">{a.originalUrl?<a className="button" href={a.originalUrl} target="_blank" rel="noreferrer" onClick={()=>void run(()=>mark(a,true))}>{a.namespace==='ashby'?'Open application':'Open on X'} <ExternalLink size={15}/></a>:
         a.postId&&<button className="button" onClick={()=>{void run(()=>mark(a,true));open({namespace:a.namespace,id:a.postId!});}}>View match</button>}
         <button className="button" onClick={()=>void run(()=>mark(a,a.readAt===null))}>{a.readAt===null?'Mark read':'Mark unread'}</button></div>
     </article>):<div className="empty"><Bell size={27}/><h3>{unread?'You’re caught up':'No notifications yet'}</h3><p>Matches below your thresholds remain in the feed.</p></div>}
@@ -390,13 +399,13 @@ function PostDetail({selection,embeds,onClose,run,lists}:{lists:Watchlist[];sele
       {post.preview==='stale'&&<p className="subtle">Cached X metadata has expired. Open the original for the current post.</p>}
       <p className="subtle">{post.createdAt!==null&&<>Posted {timestamp(post.createdAt)} · </>}Collected {timestamp(post.observedAt)}{post.kind!=='unknown'&&` · ${post.kind}`}{post.language&&` · ${post.language}`}</p>
       {!!post.provenance?.length&&<p className="subtle">Sources · {post.provenance.map(id=>collectorLabel[id]).join(', ')}</p>}
-      {post.originalUrl&&<a className="button" href={post.originalUrl} target="_blank" rel="noreferrer">Open on X <ExternalLink size={16}/></a>}
+      {post.originalUrl&&<a className="button" href={post.originalUrl} target="_blank" rel="noreferrer">{post.namespace==='ashby'?'Open application':'Open on X'} <ExternalLink size={16}/></a>}
       {!!post.media?.length&&<details className="explain"><summary>Media ({post.media.length})</summary>
         {post.media.map(({kind,width,height,alt,durationMs},index)=><p key={index}>{kind==='gif'?'GIF':kind}
           {width!==null&&height!==null&&` · ${width} × ${height}`}{durationMs!==null&&` · ${durationMs/1000} s`}{alt&&` · ${alt}`}
         </p>)}
       </details>}
-      {embeds&&post.originalUrl&&<details className="explain"><summary>Official X embed</summary>
+      {embeds&&post.namespace==='x'&&post.originalUrl&&<details className="explain"><summary>Official X embed</summary>
         <p>Loading the embed connects to X. X may receive viewing and device information for its own services, personalization, or advertising. Manage those uses in your X privacy settings.</p>
         {showEmbed?<iframe title="Official X post" src={viewPath('/embed/x/'+encodeURIComponent(post.id))} sandbox="allow-scripts" referrerPolicy="no-referrer" width="100%" height="380"/>:
           <button className="button" onClick={()=>setShowEmbed(true)}>Agree and load X embed</button>}

@@ -281,3 +281,67 @@ test('retention drains an old backlog in bounded batches and cascades quality re
       assert.equal(store.count(`SELECT count(*) n FROM ${table}`),0,table);
   }finally{await monitor.stop();store.close();}
 });
+
+test('feed pagination, totals and visible rank ignore hidden, other-list and paused scores',async t=>{
+  const store=new Store(':memory:');
+  const monitor=new Monitor(store,()=>epoch);
+  selectSession(store);
+  const first=store.saveList(localRule,epoch);
+  const second=store.saveList({...localRule,name:'Other'},epoch);
+  const third=store.saveList({...localRule,name:'Paused'},epoch);
+  for(const id of ['11','12','13'])monitor.ingest(offlinePost(id,epoch,{text:id==='13'?'Different subject':'Kernel release '+id}),store.lists,epoch,false,true);
+  store.run('UPDATE watchlists SET enabled=0 WHERE id=?',third.id);
+  store.run("UPDATE scores SET score=CASE WHEN post_id='11' THEN 20 ELSE 80 END");
+  store.run("UPDATE scores SET score=100 WHERE post_id='11' AND list_id<>?",first.id);
+  const {api,headers}=await authenticated(monitor);
+  t.after(async()=>{await api.close();store.close();});
+  const get=async(url:string)=>{
+    const result=await api.inject({url:'/api/v1/'+url,headers});
+    assert.equal(result.statusCode,200,result.body);
+    return result.json();
+  };
+  assert.equal((await get('posts?sort=score&listId='+first.id)).items[0].id,'12');
+  store.run("UPDATE scores SET explanation=json_set(explanation,'$.quality.filtered','Spam') WHERE post_id='11' AND list_id=?",second.id);
+  const page=await get('posts?sort=score&limit=1&view=recommended');
+  assert.equal(page.items[0].id,'12');
+  assert.equal(page.total,2);
+  assert.equal((await get('overview')).recommended,page.total);
+  assert.equal((await get('posts?sort=score&limit=1&view=recommended&cursor='+page.cursor)).items[0].id,'11');
+  const collected=await get('posts?view=collected');
+  assert.equal(collected.total,3);
+  assert.ok(collected.items.find((p:Candidate)=>p.id==='13').filteredReason);
+  assert.equal((await get('posts?visibility=filtered&sort=score&listId='+second.id)).items[0].id,'11');
+  store.run("INSERT INTO feedback VALUES ('x','11','useful',1,?)",epoch-1);
+  assert.equal((await api.inject({method:'POST',url:'/api/v1/learning/reset',headers,payload:{}})).statusCode,200);
+  assert.equal(store.feedback('x','11').favorite,true);
+  assert.equal(store.value('learning:reset',0),epoch);
+});
+
+test('incremental searches keep separate account and batch checkpoints through restart and partial results',async t=>{
+  const {planSearch,startReport}=await import('../apps/service/discovery');
+  const path=database(t);
+  let store=new Store(path);
+  try{
+    const rule=store.saveList(localRule,epoch);
+    const partial=planSearch(store,'default',[rule])!;
+    partial.advance([offlinePost('40',epoch),offlinePost('20',epoch)],{...startReport(epoch,1),outcome:'Partial'});
+    store.close();
+    store=new Store(path);
+    assert.equal(planSearch(store,'second',[rule])!.query,'kernel');
+    const back=planSearch(store,'default',[rule])!;
+    assert.match(back.query,/max_id:19/);
+    back.advance([offlinePost('18',epoch)],{...startReport(epoch,1),outcome:'Exhausted'});
+    assert.match(planSearch(store,'default',[rule])!.query,/since_id:40/);
+    const next={...rule,revision:rule.revision+1};
+    assert.equal(planSearch(store,'default',[next])!.query,'kernel');
+    const many={...rule,terms:['remote internship','sql','python','agent','media','linux','ai'].map(text=>({direction:'include' as const,kind:'phrase' as const,important:false,text}))};
+    const seen=new Set<string>();
+    for(let turn=0;turn<30;turn++){
+      const choice=planSearch(store,'default',[many])!;
+      seen.add(choice.query);
+      choice.advance([],{...startReport(epoch,choice.total),outcome:'Empty'});
+    }
+    assert.equal(seen.size,3);
+    assert.ok(seen.has('"remote internship"'));
+  }finally{store.close();}
+});

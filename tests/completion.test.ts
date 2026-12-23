@@ -21,7 +21,7 @@ test('manual shares and imports use local ranking without scheduling alerts',asy
     const session=await api.inject({method:'POST',url:'/api/v1/session',headers:{host,origin},payload:{nonce:new URL(boot.json().url).hash.slice(6)}});
     const headers={host,origin,cookie:String(session.headers['set-cookie']).split(';')[0],'x-monitor-csrf':session.json().csrf};
     const sources=(await api.inject({url:'/api/v1/sources',headers})).json<SourceInfo[]>();
-    assert.deepEqual(sources.map(source=>source.id).sort(),['mock','session']);
+    assert.deepEqual(sources.map(source=>source.id).sort(),['ashby','mock','session']);
     assert.equal(sources.find(source=>source.id==='session')?.status,'Unsupported');
     assert.equal(sources.find(source=>source.id==='session')?.browser?.available,false);
     assert.equal((await api.inject({method:'PUT',url:'/api/v1/sources/hosted/active',headers})).statusCode,400);

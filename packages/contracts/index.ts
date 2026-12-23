@@ -1,6 +1,6 @@
 import { z } from 'zod';
 
-export const normalize = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[\u200b\u00ad\ufeff]/gu,'').replace(/\s+/gu, ' ').trim();
+export const normalize = (text: string) => text.normalize('NFKC').toLowerCase().replace(/[\u200b\u00ad\ufeff\u2060\u202a-\u202e\u2066-\u2069]/gu,'').replace(/\s+/gu, ' ').trim();
 export const handle = z.string().trim().regex(/^@?[\p{L}\p{N}_]{1,30}$/u).transform(v => normalize(v).replace(/^@/, ''));
 const counter = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const threshold = z.number().int().min(0).max(100);
@@ -128,6 +128,7 @@ export const settingsSchema = z.strictObject({
   freshness:freshnessSchema.default(defaultFreshness),
   quality:qualitySchema.default(defaultQuality),
   alerts:z.enum(['all','important','summary','off']).optional(),
+  contextualRanking:z.boolean().optional(),
   followingSync:z.boolean().nullish(),engagementRefresh:z.boolean().nullish(),
   digest:z.boolean().default(false),
 });
@@ -150,14 +151,14 @@ export const postMediaSchema=z.strictObject({
   width:counter.nullable(),height:counter.nullable(),alt:z.string().max(1000).nullable(),durationMs:counter.nullable(),
 });
 export const kindSchema = z.enum(['original','reply','repost','quote','unknown']);
-export const namespaceSchema = z.enum(['mock','x']);
+export const namespaceSchema = z.enum(['mock','x','ashby']);
 export type Source = z.infer<typeof namespaceSchema>;
-export const collectorSchema = z.enum(['mock','session']);
+export const collectorSchema = z.enum(['mock','session','ashby']);
 export type CollectorId = z.infer<typeof collectorSchema>;
-export const historyCollectorSchema = z.enum(['mock','session','manual','hosted','x']);
+export const historyCollectorSchema = z.enum(['mock','session','ashby','manual','hosted','x']);
 export type HistoryCollectorId = z.infer<typeof historyCollectorSchema>;
 export const collectorLabel:Record<HistoryCollectorId,string> = {
-  mock:'Simulated',session:'Local X Account',manual:'Manual X imports',hosted:'Earlier remote collection',x:'Earlier X collection',
+  mock:'Simulated',ashby:'Employer boards',session:'Local X Account',manual:'Manual X imports',hosted:'Earlier remote collection',x:'Earlier X collection',
 };
 export type Candidate = {
   namespace: Source; id:string; canonicalId:string; text:string; authorId:string|null; handle:string|null;
@@ -172,6 +173,7 @@ export type Candidate = {
 export type Classification = 'silent'|'standard'|'immediate'|'delayed';
 export type EligibilityCheck='confirmed'|'incompatible'|'unknown';
 export type InternshipEligibility={
+  lowConfidence?:string;
   state:'VERIFIED'|'NEEDS VERIFICATION'|'REJECTED';
   kind:string; reasons:string[]; skills:string[]; pay:string; hours?:string; validUntil?:number;
   checks:Record<'remote'|'country'|'education'|'stipend'|'experience'|'open'|'fit',EligibilityCheck>;
@@ -192,7 +194,7 @@ export type Match = Score & {listId:string;listName:string;revision:number;suppr
 export type Post = Omit<Candidate,'observation'|'text'|'collector'|'media'> & {
   text:string|null; originalUrl:string|null; firstSeenAt:number; simulated:boolean; matches:Match[];
   feedback:Feedback; preferences:Preferences; snapshots?:{collectedAt:number;metrics:Metrics}[];
-  preview?:'simulation'|'user-shared'|'manual-import'|'local-collection'|'metadata'|'unresolved'|'stale';
+  preview?:'job-listing'|'simulation'|'user-shared'|'manual-import'|'local-collection'|'metadata'|'unresolved'|'stale';
   collector?:HistoryCollectorId;
   provenance?:HistoryCollectorId[];
   media?:z.infer<typeof postMediaSchema>[];
@@ -209,10 +211,18 @@ export type MonitorStatus = {
   error:string|null; gap:string|null; intervalSeconds:number;
   coverage?:CollectionCoverage;
 };
+export type SearchReport={
+  at:number;outcome:'Failed'|'Partial'|'Repeated'|'Empty'|'Exhausted';total:number;covered:number;
+  attempts:number;pages:number;requests:number;raw:number;invalid:number;repeated:number;known:number;newPosts:number;
+  updated:number;unmatched:number;spam:number;grouped:number;ineligible:number;lowConfidence?:number;review:number;recommended:number;
+  matches:number;relevantNew:number;newRecommendations:number;operations?:Record<string,number>;list?:string;
+};
 export type CollectionCoverage = {
+  boards?:{checked:number;listed:number;matched:number;added:number;changed:number;withdrawn:number};
+  report?:SearchReport;efficiency?:{cycles:number;requests:number;unique:number;recommended:number};
   lastAttempt:number|null; pages:number; posts:number; oldest:number|null; newest:number|null;
 };
-export type Overview = {today:number;verified:number;review:number;saved:number;priority:number;lists:number;unread:number;status:MonitorStatus};
+export type Overview = {recommended:number;today:number;verified:number;review:number;saved:number;priority:number;lists:number;unread:number;status:MonitorStatus};
 export const browserAccountSchema = z.discriminatedUnion('status',[
   z.strictObject({status:z.literal('Connected'),persistent:z.boolean(),handle:z.string().regex(/^[a-z0-9_]{1,15}$/i)}),
   z.strictObject({
@@ -227,7 +237,12 @@ export const browserActionSchema = z.discriminatedUnion('action',[
   z.strictObject({action:z.enum(['check','confirm','disconnect'])}),
 ]);
 export type BrowserAction = z.infer<typeof browserActionSchema>;
+export const employerBoard=z.strictObject({
+  provider:z.enum(['Ashby','Greenhouse','Lever']),slug:z.string().regex(/^[a-zA-Z0-9-]{1,40}$/),enabled:z.boolean()
+});
+export type EmployerBoard=z.infer<typeof employerBoard>;
 export type SourceInfo = {
+  directory?:(EmployerBoard&{error?:string;last?:number;listed?:number})[];
   id:CollectorId; active:boolean; configured:boolean; status:string; capabilities:string[];
   error:string|null; lastSuccess:number|null; gap?:string|null;
   nextDue:number|null; postCount:number;

@@ -1,5 +1,6 @@
 import asyncio
 import gzip
+import io
 import json
 import runpy
 import sqlite3
@@ -85,6 +86,33 @@ class PolicyTest(unittest.TestCase):
             log = db.execute("SELECT value_json FROM settings WHERE key='twscrape:operations'").fetchone()[0]
             self.assertEqual([kind for _, kind in json.loads(log)], ["support", "support", "search", "search"])
             self.assertNotIn("cursor", log)
+
+    def test_persistent_search_reuses_pool_and_stops_repeated_body(self):
+        calls = []
+
+        async def upstream(pool, request):
+            calls.append(id(pool))
+            return httpx.Response(200, json={"data": {"fixture": True}})
+
+        async def search(_api, _query, limit):
+            async with tws_http.make_client(backend="httpx") as client:
+                for page in range(2):
+                    await client.get(f"https://x.com/i/api/graphql/fixture/SearchTimeline?cursor={page}")
+            if False:
+                yield None
+
+        async def exercise():
+            async with httpx.AsyncHTTPTransport(trust_env=False) as pool:
+                for _ in range(2):
+                    stats = dict(attempted=0, received=0, raw=0, repeated=0, limited=False)
+                    response = await scope["live_request"](self.request("search", query="fixture"), pool, stats)
+                    self.assertEqual(response["status"], 200)
+                    self.assertTrue(stats["samePage"])
+                    self.assertEqual((stats["attempted"], stats["received"]), (2, 2))
+                self.assertEqual(calls, [id(pool)] * 4)
+
+        with patch.object(httpx.AsyncHTTPTransport, "handle_async_request", upstream), patch.object(twscrape.API, "search", search):
+            asyncio.run(exercise())
 
     def test_discovery_only_with_identical_guarded_transport(self):
         """Same two support files per operation, two search pages and three stale items."""
@@ -173,6 +201,41 @@ class PolicyTest(unittest.TestCase):
         self.assertEqual(calls, ["/i/api/graphql/fixture/Search"] * 2)
         with closing(sqlite3.connect(self.db)) as db:
             self.assertEqual(len(json.loads(db.execute("SELECT value_json FROM settings WHERE key=?", (scope["REQUEST_KEY"],)).fetchone()[0])), 60)
+
+    def test_persistent_worker_reuses_initialization_and_stops_at_restriction(self):
+        from twscrape.queue_client import XClIdGenStore, XClIdGen
+        calls = []
+
+        async def upstream(_self, request):
+            calls.append(request.url.path)
+            return httpx.Response(403 if len(calls) == 4 else 200, json={"data": {}})
+
+        async def initialize(**_kwargs):
+            async with tws_http.make_client(backend="httpx") as client:
+                await client.get("https://abs.twimg.com/fixture.js")
+            return object()
+
+        async def search(_api, _query, limit):
+            await XClIdGenStore.get("offline")
+            async with tws_http.make_client(backend="httpx") as client:
+                await client.get("https://x.com/i/api/graphql/fixture/Search")
+            return
+            yield  # An empty async iterator.
+
+        line = json.dumps(self.request("search", query="offline", action="live")) + "\n"
+        output = io.StringIO()
+        with patch.object(httpx.AsyncHTTPTransport, "handle_async_request", upstream), \
+             patch.object(twscrape.API, "search", search), patch.object(XClIdGen, "create", initialize), \
+             patch.object(XClIdGenStore, "items", {}), patch.object(sys, "stdout", output), \
+             patch.object(sys, "stdin", io.TextIOWrapper(io.BytesIO((line * 4).encode()))):
+            asyncio.run(scope["serve"]())
+        replies = [json.loads(row)["result"] for row in output.getvalue().splitlines()]
+        self.assertEqual([r["status"] for r in replies], [200, 200, 403])
+        self.assertEqual(replies[-1]["reason"], "upstream-restricted")
+        self.assertEqual(calls.count("/fixture.js"), 1)
+        with closing(sqlite3.connect(self.db)) as db:
+            ledger = db.execute("SELECT value_json FROM settings WHERE key='twscrape:operations'").fetchone()
+            self.assertEqual([kind for _, kind in json.loads(ledger[0])], ["support", "search", "search", "search"])
 
     def test_failed_attempt_and_subsequent_retry_both_count(self):
         attempts = 0

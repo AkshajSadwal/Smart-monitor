@@ -24,13 +24,13 @@ export function Opportunity({post,job,open,run,busy,restore}:{post:Post;job:Inte
   const verified=job.state==='VERIFIED'&&!post.filteredReason;
   return <article className="opportunity">
     <div className="post-meta"><span className={'signal-label '+(verified?'verified':post.filteredReason?'excluded':'review')}>
-      {post.filteredReason?'Filtered':verified?'Verified by you':'Needs verification'}</span>
-      <span>{age(post.createdAt)}</span>{post.simulated&&<span>Simulated</span>}{post.preview==='manual-import'&&<span>Manual import</span>}</div>
+      {post.filteredReason?'Filtered':verified?'Verified by you':job.lowConfidence?'Low confidence':'Needs verification'}</span>
+      <span>{post.namespace==='ashby'?'Posted ':''}{age(post.createdAt)}</span>{post.namespace==='ashby'&&<span>{post.id.startsWith('gh_')?'Greenhouse':post.id.startsWith('lv_')?'Lever':'Ashby'} · {post.displayName} · First seen {age(post.firstSeenAt)}</span>}{post.simulated&&<span>Simulated</span>}{post.preview==='manual-import'&&<span>Manual import</span>}</div>
     <h3>{job.multiple&&!verified?'Multiple openings':job.role||job.employment||'Vacancy'}{job.employer&&<span> · {job.employer}</span>}</h3>
     <div className="facts"><strong>{job.pay}</strong><span>{[job.mode,job.region||job.location].filter(Boolean).join(' · ')||'Location unknown'}</span>{job.deadline&&<span>Apply by {job.deadline}</span>}</div>
-    {post.filteredReason?<p className="warning">{post.filteredReason}</p>:<p className="subtle">{job.skills.length?'Skills in common · '+job.skills.slice(0,5).join(', '):post.matches[0]?.matched.join(' · ')}{job.hours&&' · Check hours '+job.hours}</p>}
+    {post.filteredReason?<p className="warning">{post.filteredReason}</p>:<p className="subtle">{job.lowConfidence??(job.skills.length?'Skills in common · '+job.skills.slice(0,5).join(', '):post.matches[0]?.matched.join(' · '))}{job.hours&&' · Check hours '+job.hours}</p>}
     <div className="actions"><button className="button primary" onClick={()=>open(post)}>{verified||post.filteredReason?'View opportunity':'View & verify'}</button>
-      {post.originalUrl&&<a className="button" href={post.originalUrl} target="_blank" rel="noreferrer">Open on X <ExternalLink size={14}/></a>}
+      {post.originalUrl&&<a className="button" href={post.originalUrl} target="_blank" rel="noreferrer">{post.namespace==='ashby'?'Open application':'Open on X'} <ExternalLink size={14}/></a>}
       <QuickActions post={post} run={run} busy={busy}/>
       {restore&&job.state!=='REJECTED'&&<button className="button" onClick={restore}>Restore to feed</button>}
     </div>
@@ -72,7 +72,7 @@ export function ListingReview({post,lists,path,run,load}:{post:Post;lists:Watchl
       {job.url&&<p className="subtle">Unverified link from post · {job.url}</p>}
     </details>
     {error&&<p role="alert" className="warning">{error}</p>}
-    {prefs&&post.namespace==='x'&&post.text&&!match.quality?.filtered&&job.state!=='REJECTED'&&
+    {prefs&&post.namespace!=='mock'&&post.text&&!match.quality?.filtered&&job.state!=='REJECTED'&&
       <details className="explain" key={match.listId+job.state} open={job.state!=='VERIFIED'}><summary>Record an official listing check</summary>
       <form className="form-stack" onSubmit={event=>{
         event.preventDefault();
@@ -83,7 +83,7 @@ export function ListingReview({post,lists,path,run,load}:{post:Post;lists:Watchl
       }}>
         <p>{jobRequirements(prefs)||'Check your watchlist requirements'}</p>
         <p className="subtle">Check the employer page independently. One review per post, valid for up to 24 hours. A new review replaces the previous one.</p>
-        <label>Official listing URL<input name="source" type="url" required defaultValue={job.source} placeholder="https://…"/></label>
+        <label>Official listing URL<input name="source" type="url" required defaultValue={job.source??(post.namespace==='ashby'?post.originalUrl??'':'')} placeholder="https://…"/></label>
         <details><summary>Extract from pasted listing</summary>
           <label>Public listing text only · processed locally<textarea maxLength={12000} value={sample} onChange={e=>{setSample(e.target.value);setParsed(undefined);}}/></label>
           <button type="button" className="button" disabled={busy||!sample.trim()} onClick={()=>void work(async()=>setParsed(await request<InternshipEligibility>('/listing-preview','POST',{text:sample,listId:list.id})))}>Extract details</button>

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {templates,starterRule} from '../packages/contracts/templates';
 import {diverseHighlights} from '../packages/contracts/highlights';
-import {type Post,watchlist,defaults,unknownMetrics} from '../packages/contracts/index';
+import {type Candidate,type Post,watchlist,defaults,unknownMetrics} from '../packages/contracts/index';
 import {scorePost} from '../apps/service/rank';
 import {evaluateRecommendations} from './recommendation-evaluation';
 
@@ -43,4 +43,25 @@ test('pay periods, third-party estimates, optional experience and applicant post
   assert.equal(check('Hiring software intern. Estimated salary USD 30/hour.')?.checks.stipend,'unknown');
   assert.equal(check('I applied for an intern role. Hiring team assigned a task.')?.state,'REJECTED');
   assert.equal(check('Apply now for a paid fellowship. USD 30/hour.')?.state,'NEEDS VERIFICATION');
+});
+
+test('held-out editorial negatives cannot be rescued by context or popularity',()=>{
+  const samples=[
+    [3,'Machine learning: fake announcement about a benchmark release with example code'],
+    [4,'Cloud provider has not announced a policy change today'],
+    [5,'GitHub tutorial with code and guide: misleading headline'],
+    [6,'We have not released our public beta with new features'],
+    [8,'False claim that the research paper published new accuracy results'],
+  ] as const;
+  for(const [index,text] of samples){
+    const list={...starterRule(templates[index]),enabled:true};
+    const p:Candidate={namespace:'mock',id:'1',canonicalId:'1',text,createdAt:0,observedAt:1000,kind:'quote',
+      language:null,handle:null,displayName:null,authorId:null,observation:'example',metrics:{...unknownMetrics,likes:100000}};
+    for(const contextualRanking of [false,true]){
+      const result=scorePost(p,list,{...defaults,contextualRanking},{feedback:1});
+      assert.equal(result.keywords.matched,true,text);
+      assert.equal(result.intent.status,'mismatch',text);
+      assert.equal(result.result?.classification,'silent');
+    }
+  }
 });

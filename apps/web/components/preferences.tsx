@@ -3,7 +3,7 @@
 import {Database,Radio} from 'lucide-react';
 import Link from 'next/link';
 import {useEffect,useState,type FormEvent} from 'react';
-import {defaultWeights,collectorLabel,DEFAULT_POLL_SECONDS,X_MIN_POLL_SECONDS,type BrowserAction,type CollectionCoverage,type LocalAccount,type MonitorStatus,type RequestUsage,type Settings,type Source,type SourceInfo} from '../../../packages/contracts/index';
+import {defaultWeights,collectorLabel,DEFAULT_POLL_SECONDS,X_MIN_POLL_SECONDS,type EmployerBoard,type BrowserAction,type CollectionCoverage,type LocalAccount,type MonitorStatus,type RequestUsage,type Settings,type Source,type SourceInfo} from '../../../packages/contracts/index';
 import {label,monitoringLabel,nextCollection,request,statusTone,timestamp} from './client';
 import {Mascot} from './mascot/mascot';
 import {Modal,type ProfileSettings,type Run} from './workspace';
@@ -13,6 +13,12 @@ export function SourcesPage({sources,monitor,reduced,run,busy}:{sources:SourceIn
   const [importOpen,setImportOpen]=useState(false),[share,setShare]=useState(false);
   const [acknowledged,setAcknowledged]=useState(false);
   const local=sources.find(source=>source.id==='session');
+  const boards=sources.find(source=>source.id==='ashby');
+  const scan=boards?.coverage?.boards;
+  const entries=boards?.directory??[];
+  const enabled=entries.filter(b=>b.enabled);
+  const saveDirectory=(rows:EmployerBoard[])=>run(()=>request('/sources/ashby/directory','PUT',
+    rows.map(({provider,slug,enabled})=>({provider,slug,enabled}))), 'Employer directory updated.');
   const simulated=sources.find(source=>source.id==='mock');
   const select=(source:SourceInfo)=>void run(()=>request(`/sources/${source.id}/active`,'PUT'),`Selected ${collectorLabel[source.id]}.`);
   return <div className="stack">
@@ -30,7 +36,7 @@ export function SourcesPage({sources,monitor,reduced,run,busy}:{sources:SourceIn
           <dl className="fields"><RequestUsageFields usage={local.requestUsage}/>
             <div><dt>Collection engine</dt><dd>{local.pythonWorker??'Unavailable'}</dd></div>
           </dl>
-          <CoverageFields coverage={monitor.coverage}/>
+          <CoverageFields coverage={local.coverage}/>
         </details>
         {local.status==='Unsupported'&&<p className="warning">Automatic X collection requires X authorization. You can still share or import posts manually.</p>}
         {local.collectionPermission!==undefined&&<div className="explain form-stack">
@@ -76,6 +82,44 @@ export function SourcesPage({sources,monitor,reduced,run,busy}:{sources:SourceIn
               View manual posts
             </Link>
           )}
+        </div>
+      </section>}
+      {boards&&<section className="panel form-stack">
+        <div className="panel-heading"><div><h2>Employer boards</h2><p>Public employer listings · {boards.status}</p></div><span className="stat-icon"><Radio size={18}/></span></div>
+        <p className="subtle">{enabled.length} enabled · {boards.capabilities.join(' · ')}</p>
+        <p>Checks run on your monitoring schedule, at most every 45 minutes for Ashby, 90 for Greenhouse and 135 for Lever. Watchlist matching stays local.</p>
+        <details className="explain"><summary>Manage employer boards ({entries.length})</summary>
+          <form className="actions" onSubmit={async e=>{
+            e.preventDefault();
+            const form=e.currentTarget,data=new FormData(form);
+            if(await saveDirectory([...entries,{provider:data.get('provider') as EmployerBoard['provider'],slug:String(data.get('slug')),enabled:true}]))form.reset();
+          }}>
+            <label>Provider<select name="provider">{boards.capabilities.map(p=><option key={p}>{p}</option>)}</select></label>
+            <label>Board name<input name="slug" required maxLength={40} pattern="[a-zA-Z0-9\-]+" placeholder="e.g. supabase"/></label>
+            <button className="button" disabled={busy||entries.length>=150}>Add board</button>
+          </form>
+          <p className="subtle">Use the exact board name from the public URL. Changes take effect on the next check. Removing a board keeps its history.</p>
+          <div style={{maxHeight:350,overflowY:'auto'}}>{entries.map((b,i)=><div className="preference-row" key={b.provider+b.slug}>
+            <label><input type="checkbox" checked={b.enabled} disabled={busy} onChange={()=>void saveDirectory(entries.map(row=>row===b?{...b,enabled:!b.enabled}:row))}/> {b.slug} · {b.provider}</label>
+            <small>{b.error??(b.last?b.listed+' listed · '+timestamp(b.last):'Unchecked')}</small>
+            <button className="text-link" disabled={busy} onClick={()=>void saveDirectory(entries.filter((_,j)=>i!==j))}>Remove</button>
+          </div>)}</div>
+        </details>
+        <p className="subtle">No X account or API key is used.</p>
+        <dl className="fields">
+          <SourceStats source={boards} collecting={boards.active&&monitor.status==='Collecting'}/>
+          {scan&&<>
+            <div><dt>Last check</dt><dd>{scan.checked} boards · {scan.listed} listings</dd></div>
+            <div><dt>Watchlist matches</dt><dd>{scan.matched} matched · {scan.added} new</dd></div>
+            <div><dt>Listing changes</dt><dd>{scan.changed} updated · {scan.withdrawn} removed</dd></div>
+          </>}
+        </dl>
+        <p className="subtle">Freshness uses the earliest posting date seen. Lever supplies creation time. Check pay and eligibility on the application page.</p>
+        {boards.error&&<p className="warning">{boards.error}</p>}
+        <div className="actions">
+          <button className="button primary" disabled={busy||boards.active} onClick={()=>select(boards)}>{boards.active?'Selected':'Use employer boards'}</button>
+          <Link className="button" href="/feed/?collector=ashby&view=collected">View listings</Link>
+          <Link className="button" href="/feed/?collector=ashby&view=older">Older listings</Link>
         </div>
       </section>}
       {simulated&&<section className="panel form-stack">
@@ -172,7 +216,8 @@ function SourceStats({source,collecting}:{source:SourceInfo;collecting:boolean})
   return <>
     <div><dt>Last successful collection</dt><dd>{timestamp(source.lastSuccess)}</dd></div>
     <div><dt>Next scheduled collection</dt><dd>{nextCollection(source.nextDue,collecting,source.requestUsage?.heldUntil)}</dd></div>
-    <div><dt>Collected posts</dt><dd>{source.postCount}</dd></div>
+    <div><dt>Collected posts</dt><dd>{source.postCount} retained</dd></div>
+    {source.coverage?.report&&<div><dt>Last search</dt><dd>{source.coverage.report.outcome} · {source.coverage.report.newPosts} new</dd></div>}
   </>;
 }
 
@@ -189,9 +234,19 @@ export function RequestUsageFields({usage}:{usage?:RequestUsage}) {
 
 export function CoverageFields({coverage}:{coverage?:CollectionCoverage}) {
   if(!coverage)return null;
+  const {report:r,efficiency:e}=coverage;
   return <dl className="fields">
     <div><dt>Last attempt</dt><dd>{timestamp(coverage.lastAttempt)}</dd></div>
-    <div><dt>Latest attempt</dt><dd>{coverage.posts} posts · {coverage.pages} pages</dd></div>
+    {r?<><div><dt>Search outcome</dt><dd>{r.outcome} · {r.pages}/{r.attempts} pages received</dd></div>
+      <div><dt>Search cost</dt><dd>{r.requests} requests · {Object.entries(r.operations??{}).map(([k,v])=>v+' '+k).join(' · ')}</dd></div>
+      <div><dt>Raw results</dt><dd>{r.raw} · {r.repeated} repeats · {r.invalid} expired, invalid or discarded</dd></div>
+      <div><dt>Unique records</dt><dd>{r.newPosts} new · {r.known} known ({r.updated} updated)</dd></div>
+      <div><dt>Watchlist matches</dt><dd>{r.matches} across {r.known+r.newPosts-r.unmatched} posts</dd></div>
+      <div><dt>Outside results</dt><dd>{r.unmatched} unmatched · {r.spam} spam or promotional · {r.grouped} grouped · {r.ineligible} ineligible or filtered</dd></div>
+      <div><dt>Eligible in batch</dt><dd>{r.review} for review · {r.recommended} recommended · {r.lowConfidence??0} low confidence</dd></div>
+      <div><dt>Account query coverage</dt><dd>{r.covered} of {r.total} batches checked</dd></div></>:
+      <div><dt>Latest attempt</dt><dd>{coverage.posts} observations · {coverage.pages} batches</dd></div>}
+    {!!e?.requests&&<div><dt>Last {e.cycles} searches</dt><dd>{(e.unique/e.requests).toFixed(2)} new · {(e.recommended/e.requests).toFixed(2)} new recommended per request</dd></div>}
     <div><dt>Oldest covered</dt><dd>{timestamp(coverage.oldest)}</dd></div>
     <div><dt>Newest covered</dt><dd>{timestamp(coverage.newest)}</dd></div>
   </dl>;
@@ -252,7 +307,7 @@ function ImportPosts({busy,close,run}:{busy:boolean;close:()=>void;run:Run}) {
 }
 
 type Preference = {namespace:Source;id:string;handle:string|null;muted:boolean;favorite:boolean;trusted:boolean};
-export function SettingsPage({settings,run,busy,localX}:{settings:ProfileSettings;run:Run;busy:boolean;localX:boolean}) {
+export function SettingsPage({settings,run,busy,localX,localSource}:{localSource?:SourceInfo;settings:ProfileSettings;run:Run;busy:boolean;localX:boolean}) {
   const minimum=localX?X_MIN_POLL_SECONDS:60;
   const [draft,setDraft]=useState({...settings,intervalSeconds:Math.max(minimum,settings.intervalSeconds)}),[important,setImportant]=useState(settings.importantTerms.join(', '));
   const [authors,setAuthors]=useState<Preference[]>([]),[feedback,setFeedback]=useState(''),[confirmation,setConfirmation]=useState('');
@@ -315,8 +370,14 @@ export function SettingsPage({settings,run,busy,localX}:{settings:ProfileSetting
         <div className="form-grid">{(['followingSync','engagementRefresh'] as const).map(key=><label key={key}>{key==='followingSync'?'Following sync':'Engagement refresh'}<select value={String(draft[key]??'auto')} onChange={e=>set(key,e.target.value==='auto'?null:e.target.value==='true')}>
           <option value="auto">Automatic</option><option value="true">On</option><option value="false">Off</option>
         </select></label>)}</div>
+        <h3>Collection history</h3>
+        <dl className="fields"><RequestUsageFields usage={localSource?.requestUsage}/></dl>
+        <CoverageFields coverage={localSource?.coverage}/>
+        <label className="check"><input type="checkbox" checked={!!draft.contextualRanking} onChange={e=>set('contextualRanking',e.target.checked)}/> Local context ranking</label>
+        <p className="subtle">Compare topic cues on this device after eligibility checks. No model downloads.</p>
         <h3>Relevance weights</h3>
-        <p className="subtle">Saved and rated posts influence the same author after three ratings. Set Feedback to zero to turn off that signal.</p>
+        <p className="subtle">Three or more ratings or saves influence similar posts from that author on the same watchlist. Set Feedback to zero to turn off that signal.</p>
+        <button type="button" className="button" disabled={busy} onClick={()=>void run(()=>request('/learning/reset','POST',{}),'Learning reset. Saved posts, ratings and author choices kept.')}>Reset learned preferences</button>
         <button type="button" className="button" onClick={()=>set('weights',{...defaultWeights})}>Reset weights to defaults</button><div className="form-grid">{Object.entries(draft.weights).map(([key,value])=><label key={key}>{label(key)}<input type="number" min={key==='term'?1:0} max={100} value={value} onChange={e=>set('weights',{...draft.weights,[key]:+e.target.value})}/></label>)}</div>
       </div></details>
       <section className="panel form-stack"><h2>Privacy and data</h2><div className="form-grid">
@@ -337,7 +398,7 @@ export function SettingsPage({settings,run,busy,localX}:{settings:ProfileSetting
       }}>Delete unsaved posts</button>
     </Modal>}
     <section className="panel form-stack"><h2>Author preferences</h2>{feedback&&<p className="warning">{feedback}</p>}
-      {!authors.length?<p className="subtle">Trust, favorite, or mute an author from their post details.</p>:authors.map(author=><div className="preference-row" key={author.namespace+author.id}><strong>{author.handle?'@'+author.handle:author.id}</strong><span className="subtle">{author.namespace==='mock'?'Simulated':'X'}</span>
+      {!authors.length?<p className="subtle">Trust, favorite, or mute an author from their post details.</p>:authors.map(author=><div className="preference-row" key={author.namespace+author.id}><strong>{author.handle?'@'+author.handle:author.id}</strong><span className="subtle">{author.namespace==='mock'?'Simulated':author.namespace==='ashby'?'Ashby':'X'}</span>
         <div className="actions">{(['favorite','muted','trusted'] as const).map(key=><button key={key} className="button" aria-pressed={author[key]} disabled={busy} onClick={()=>void run(async()=>{
           await request(`/authors/${author.namespace}/${author.id}/preferences`,'PUT',{favorite:author.favorite,muted:author.muted,trusted:author.trusted,[key]:!author[key]});
           setAuthors(await request('/authors/preferences'));

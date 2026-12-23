@@ -252,7 +252,7 @@ async def limited_body(response):
     return bytes(result)
 
 
-async def live_request(request):
+async def live_request(request, pool=None, stats=None):
     if package_status()["status"] != "Ready":
         return {"status": 503, "reason": "worker-unavailable"}
     import httpx
@@ -293,11 +293,20 @@ async def live_request(request):
     def reject_parse_error(*_args):
         stop(503, reason="upstream-response-invalid")
 
+    original_dump = models._write_dump
     models._write_dump = reject_parse_error
 
     attempts = set()
+    page_bodies = set()
 
-    class GuardedTransport(httpx.AsyncHTTPTransport):
+    class GuardedTransport(httpx.AsyncBaseTransport):
+        def __init__(self):
+            self.transport = pool if pool is not None else httpx.AsyncHTTPTransport(retries=0, trust_env=False)
+
+        async def aclose(self):
+            if pool is None:
+                await self.transport.aclose()
+
         async def handle_async_request(self, outbound):
             nonlocal pages
             async with lock:
@@ -327,9 +336,11 @@ async def live_request(request):
                 if hold:
                     stop(429, hold, hold_reason(db, hold))
                 pages += int(search)
+                if stats is not None:
+                    stats["attempted"] = pages
                 try:
                     outbound.headers["accept-encoding"] = "gzip, deflate"
-                    response = await super().handle_async_request(outbound)
+                    response = await self.transport.handle_async_request(outbound)
                     try:
                         limited = response_block(response.status_code, response.headers, int(time.time() * 1000))
                         if limited:
@@ -369,6 +380,19 @@ async def live_request(request):
                                 stop(403, reason="upstream-restricted")
                             if 88 in codes:
                                 stop(429, now + 15 * 60_000, "upstream-rate-limited")
+                            if search and stats is not None:
+                                if errors and not data.get("data"):
+                                    stop(503, reason="upstream-error")
+                                if not isinstance(data.get("data"), dict):
+                                    stop(503, reason="upstream-response-invalid")
+                                stats["received"] += 1
+                                digest = hash(body)
+                                if digest in page_bodies:
+                                    stats["samePage"] = True
+                                    stop(206)
+                                page_bodies.add(digest)
+                                if errors:
+                                    stats["limited"] = True
                         return buffered
                     finally:
                         await response.aclose()
@@ -381,7 +405,7 @@ async def live_request(request):
                 stop(403, reason="upstream-restricted")
             self._httpx = httpx
             self._client = httpx.AsyncClient(headers=headers, trust_env=False, follow_redirects=False,
-                                             transport=GuardedTransport(retries=0, trust_env=False), timeout=7)
+                                             transport=GuardedTransport(), timeout=7)
 
     class SingleSession(AccountsPool):
         async def get_for_queue_or_wait(self, queue):
@@ -403,6 +427,7 @@ async def live_request(request):
                 stop(503, reason="worker-credentials-invalid")
             stop(403, reason="worker-account-inactive")
 
+    original_client = transport_module.HttpxClient
     transport_module.HttpxClient = PlainClient
     api = API(SingleSession(raise_when_no_account=True))
     now = int(time.time() * 1000)
@@ -418,7 +443,13 @@ async def live_request(request):
                 raise ValueError
             async with aclosing(api.search(query, limit=40)) as posts:
                 async for post in posts:
+                    if stats is not None:
+                        stats["raw"] += 1
+                        if post.id_str in items:
+                            stats["repeated"] += 1
                     items[post.id_str] = normalize_post(json.loads(post.json()), now)
+                    if len(items) >= 40:
+                        break
         elif operation == "lookup":
             ids = request["ids"]
             if not isinstance(ids, list) or not 1 <= len(ids) <= 3 or not all(identifier(value) for value in ids):
@@ -446,10 +477,55 @@ async def live_request(request):
         return {"status": 503, "reason": "upstream-response-invalid"}
     except Exception:
         return blocked or {"status": 503, "reason": "worker-request-failed"}
+    finally:
+        transport_module.HttpxClient = original_client
+        models._write_dump = original_dump
+    if blocked and blocked["status"] != 206:
+        return blocked
+    if operation == "search" and stats is not None:
+        if not stats["received"]:
+            return {"status": 503, "reason": "upstream-response-invalid"}
+        stats["limited"] = bool(stats["limited"] or blocked or len(items) == 40)
     return {"status": 200, "items": list(items.values())}
 
 
+async def serve():
+    # One anonymous pipe per binding. Only the pinned library's own initialization
+    # cache and the network pool survive. Every operation gets a fresh policy guard.
+    if package_status()["status"] != "Ready":
+        return
+    import httpx
+    import hashlib
+    binding = None
+    async with httpx.AsyncHTTPTransport(retries=0, trust_env=False) as pool:
+        while True:
+            raw = sys.stdin.buffer.readline(MAX_REQUEST + 1)
+            if not raw or len(raw) > MAX_REQUEST or not raw.endswith(b"\n"):
+                return
+            request = json.loads(raw)
+            if request.get("action") != "live":
+                return
+            identity = hashlib.sha256(json.dumps([request["db"], request["credentials"]], sort_keys=True).encode()).digest()
+            if binding is not None and identity != binding:
+                return
+            binding = identity
+            stats = dict(attempted=0, received=0, raw=0, repeated=0, limited=False)
+            result = await live_request(request, pool, stats)
+            if request["operation"] == "search":
+                result["pages"] = stats
+            print(json.dumps({"result": result}, ensure_ascii=True, allow_nan=False), flush=True)
+            if result["status"] != 200:
+                return
+            del raw, request, result
+
+
 def main():
+    if sys.argv[1:] == ["--serve"]:
+        try:
+            asyncio.run(serve())
+        except Exception:
+            pass  # Never emit request details or exception traces to the parent.
+        return
     response = {"error": "Invalid request"}
     try:
         raw = sys.stdin.buffer.read(MAX_REQUEST + 1)

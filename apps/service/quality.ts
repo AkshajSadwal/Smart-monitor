@@ -6,7 +6,7 @@ import {hash,json} from './storage';
 const day=86_400_000;
 const words=(text:string)=>normalize(text).match(/[\p{L}\p{N}]+/gu)??[];
 const stopWords=new Set(['the','a','an','at','to','and','for','of','with','in','is','are','on','from','now','apply','hiring']);
-const gatedEngagement=/\b(?:like|repost|retweet|share|comment|reply|follow(?= (?:us|me|to|for|@)))\b[^.!?\n]{0,70}\b(?:to (?:get|receive|unlock|access)|for)\s+(?:(?:the|a|an|your) )?(?:(?:application|job|download|full) )?(?:link|details|access)\b/i;
+const gatedEngagement=/\b(?:like|repost|retweet|share|comment|reply|follow(?= (?:us|me|to|for|@)))\b[^.!?\n]{0,70}\b(?:to (?:get|receive|unlock|access)|for)\s+(?:(?:the|a|an|your) )?(?:(?:application|job|download|full) )?(?:link|details|access|code|repository|dataset)\b/i;
 const noise=/\b(?:like|repost|retweet|follow) (?:this|me|us|and)\b|\b(?:comment|reply) [“"']?\w+[”"']? (?:for|to)\b|\bdm (?:me|us) for (?:the )?(?:link|details)\b/i;
 const urgent=/\b(?:act now|last chance|limited time|today only|don't miss out)\b/i;
 const recruitment=/\b(?:hiring|recruit(?:er|ing|ment)|jobs?|employment|intern(?:s|ships?)?|work placement)\b/;
@@ -106,12 +106,18 @@ function changesOpportunity(current:ReturnType<typeof opportunityDetails>,previo
     deadline.year!==undefined&&otherDeadline.year!==undefined&&deadline.year!==otherDeadline.year);
 }
 
+export function vacancyEmployer(text:string){
+  // Match labels independently of the case of the employer's name. Keep line boundaries.
+  return /\bcompany(?:[ \t]+name)?[ \t]*[:–-][ \t]*([\w.-]+(?:[ \t]+(?!is\b|role\b|location\b|hiring\b)[\w.-]+){0,3})/i.exec(text)?.[1]
+    ??/(?:^|\n|[^\w ]\s*)([A-Z][\w.-]*(?: [A-Z][\w.-]*){0,3}) is (?:now )?[Hh]iring\b/.exec(text)?.[1]
+    ??/\bat (@?[\w.-]*[A-Z][\w.-]*(?: [A-Z][\w.-]*){0,3})/.exec(text)?.[1];
+}
+
 // Strong vacancy evidence can survive different wording, authors and shortened links.
 function vacancy(text:string){
   const clean=normalize(text).replace(/\bbengaluru\b/g,'bangalore');
   if(!/\bintern(?:s|ships?)?\b/.test(clean)&&!(/\b(?:hiring|vacancy|opening)\b/.test(clean)&&/\b(?:engineer|developer|designer|analyst)\b/.test(clean)))return;
-  const name=/(?:^|\n|[^\w ]\s*)([A-Z][\w.-]*(?: [A-Z][\w.-]*){0,3}) is (?:now )?[Hh]iring\b/.exec(text)?.[1]
-    ??/(?:\b[Cc]ompany(?: name)?:\s*|\bat )([A-Z][\w.-]*(?: [A-Z][\w.-]*){0,3})/.exec(text)?.[1];
+  const name=vacancyEmployer(text);
   const role=/\b(front[ -]?end|back[ -]?end|full[ -]?stack|android|ios|devops|data engineering|data science|machine learning|security|mobile)\b(?=.{0,40}\b(?:intern|developer|engineer))/.exec(clean)?.[1]
     ??/\bintern\s*[(–-]\s*(backend|frontend|full stack|android|ios)/.exec(clean)?.[1];
   const id=/\b(?:job|req(?:uisition)?|opening) (?:id|number|code)\s*[:#-]?\s*([a-z0-9-]+)/.exec(clean)?.[1];
@@ -123,6 +129,7 @@ function vacancy(text:string){
     city:city?hash(city):undefined,batch,reopened:/\bre-?opened\b/.test(clean)};
 }
 
+const fingerprintVersion=4;
 export function fingerprint(text:string){
   const urls=[...new Set([...text.matchAll(linkPattern)].flatMap(match=>normalizeLink(match[0])??[]).filter(link=>!/^([^/]+)\/(?:careers|jobs|openings|apply)$/i.test(link)))].slice(0,8).map(hash);
   const cleaned=text.replace(linkPattern,' ').replace(/[#@]/g,'');
@@ -132,7 +139,7 @@ export function fingerprint(text:string){
   const organization=text.match(/\bat\s+([A-Z][\w.-]{1,40})(?=\s|[,.!]|$)/)?.[1]?.toLowerCase();
   const tokenHash=(token:string)=>hash(token).slice(0,16);
   return {signature:hash(tokens.join(' ')),tokens:unique.map(tokenHash),urls,information:unique.length,organization:organization?tokenHash(organization):undefined,
-    dateTerms:unique.filter(token=>/^\d{1,4}$/.test(token)).map(tokenHash),opportunity:opportunityDetails(cleaned),vacancy:vacancy(cleaned),version:3,
+    dateTerms:unique.filter(token=>/^\d{1,4}$/.test(token)).map(tokenHash),opportunity:opportunityDetails(cleaned),vacancy:vacancy(cleaned),version:fingerprintVersion,
     stuffed:hashtags>=7||(tokens.length>=12&&new Set(tokens).size/tokens.length<.45)};
 }
 
@@ -147,7 +154,7 @@ export function similarity(a:string[],b:string[]){
 export function cacheQuality(store:Store,post:Candidate,now:number){
   const old=store.get<{content_hash:string;version:number|null}>(`SELECT content_hash,json_extract(features,'$.version') version FROM post_quality WHERE namespace=? AND post_id=?`,post.namespace,post.id);
   const content=hash(post.text);
-  if(old?.content_hash===content&&old.version===3)return;
+  if(old?.content_hash===content&&old.version===fingerprintVersion)return;
   const features=fingerprint(post.text);
   const history=(filter:string,limit:number,...params:unknown[])=>store.all<Similar>(`SELECT q.post_id id,q.author_id,q.signature,q.features,q.group_key,p.created_at,p.first_seen_at,p.text
     FROM post_quality q JOIN posts p ON p.namespace=q.namespace AND p.id=q.post_id
@@ -165,7 +172,7 @@ export function cacheQuality(store:Store,post:Candidate,now:number){
   const neighbors=matches.flatMap(row=>{
     const other=json<Fingerprint>(row.features);
     // During a cache upgrade only compare against already rebuilt records.
-    if(old&&old.version!==3&&other.version!==3)return [];
+    if(old&&old.version!==fingerprintVersion&&other.version!==fingerprintVersion)return [];
     const overlap=similarity(features.tokens,other.tokens);
     const link=features.urls.some(url=>other.urls.includes(url));
     const exact=row.signature===features.signature&&features.information>=3;
@@ -202,11 +209,11 @@ export function cacheQuality(store:Store,post:Candidate,now:number){
 }
 
 export function refreshAuthorQuality(store:Store,namespace:string,id:string,now:number,createdAt?:number|null,postCount?:number|null){
-  const rows=store.all<{signature:string;neighbors:string;text:string|null;rating:string|null;relevant:number}>(`SELECT q.signature,q.neighbors,p.text,f.rating,
-    EXISTS(SELECT 1 FROM scores s WHERE s.namespace=p.namespace AND s.post_id=p.id) relevant
+  const rows=store.all<{signature:string;neighbors:string;text:string|null;rating:string|null;relevant:number}>(`SELECT q.signature,q.neighbors,p.text,CASE WHEN f.updated_at>? THEN f.rating END rating,
+    EXISTS(SELECT 1 FROM scores s WHERE s.namespace=p.namespace AND s.post_id=p.id AND json_extract(s.explanation,'$.quality.filtered') IS NULL AND coalesce(json_extract(s.explanation,'$.eligibility.state'),'')!='REJECTED') relevant
     FROM post_quality q JOIN posts p ON p.namespace=q.namespace AND p.id=q.post_id
     LEFT JOIN feedback f ON f.namespace=p.namespace AND f.post_id=p.id
-    WHERE q.namespace=? AND q.author_id=? AND q.seen_at>=? ORDER BY q.seen_at DESC LIMIT 32`,namespace,id,now-30*day);
+    WHERE q.namespace=? AND q.author_id=? AND q.seen_at>=? ORDER BY q.seen_at DESC LIMIT 32`,store.value('learning:reset',0),namespace,id,now-30*day);
   const stats={posts:rows.length,diversity:new Set(rows.map(row=>row.signature)).size,
     repeated:rows.filter(row=>json<Neighbor[]>(row.neighbors).some(other=>other.sameAuthor&&(other.exact||other.overlap>=.85))).length,
     promotional:rows.filter(({text})=>!!text&&(promo.test(text)||gatedEngagement.test(text)||noise.test(text))).length,
@@ -241,6 +248,8 @@ const seekingOpening=/\blooking for (?:[\w-]+ ){0,5}(?:internships?|jobs?|roles?
 const hiringInquiry=/\b(?:anyone know|do you know|how to tell if|wonder(?:ing)?|are there|is anyone)\b[^.!?]{0,70}\b(?:hiring|internships?|open roles?)\b/;
 const jobAdvice=/\b(?:interview (?:prep(?:aration)?|questions?|tips)|career (?:advice|tips)|internship advice|how to (?:get|find|land|ace) (?:an? |your )?internship|debate|argument)\b/;
 const experience=/\b(?:my|our|his|her|their) (?:first |last |summer )?internship\b|\b(?:went for|finished|completed|worked as|during) (?:an? |my |their )?(?:internship|intern)\b|\b(?:internship|interning) (?:experience|story)\b/;
+const employmentUpdate=/\b(?:completed|finished|wrapped up|worked as|(?:weeks?|months?|years?) as|started (?:a )?new (?:position|role) as|joined .{1,45} as|formerly)\s+(?:[\w-]+ ){0,7}intern(?:ship)?\b/;
+const resumeHistory=/\b(?:background|past experience):[^.!?]{0,130}\bintern(?:ship)? at\b/;
 
 const editorialIntents={
   'Technical insights and educational content':{
@@ -274,6 +283,8 @@ export function assessIntent(text:string,rule:Rule,policy:QualityPolicy):IntentM
   const report=(status:IntentMatch['status'],reason:string,details=0):IntentMatch=>({intent,status,reason,details});
   if(intent==='Any relevant discussion')return report('match','Any relevant discussion is allowed.');
   const normalized=normalize(text).replace(/https?:\/\/\S+/g,'https://link');
+  if(/\b(?:fake|false|misleading|debunked|parody|satirical) (?:claim|post|rumou?r|announcement|headline)|\b(?:quote|repost).{0,120}\b(?:fake|not true|false|misleading)\b/.test(normalized))
+    return report('mismatch','Disputed or misleading quotation.');
   if(intent==='Custom'){
     const details=(rule.customIntentTerms??[]).filter(term=>containsTerm(normalized,normalize(term))).length;
     return details?report('match','Found a custom intent cue.',details):report('mismatch','No custom intent cue was found.');
@@ -287,8 +298,11 @@ export function assessIntent(text:string,rule:Rule,policy:QualityPolicy):IntentM
     const referral=/\breferring for (?:[\w-]+ ){0,4}intern(?:ship)?s?\b/.test(normalized)&&
       /\b(?:reply with|send|submit) (?:your |a )?(?:resume|cv|portfolio)\b/.test(normalized);
     const vacancyCard=/^company[ \t]*[:–-][ \t]*[^\r\n]+\r?\nrole[ \t]*[:–-][ \t]*[^\r\n]*\bintern(?:ship)?\b[^\r\n]*\r?\n\s*https:\/\/\S+$/i.test(text.trim());
-    const direct=shortHiring.test(normalized)||opening.test(normalized)||referral,apply=application.test(normalized)||
-      /\bapplication link\s*:\s*https?:\/\//.test(normalized)||vacancyCard;
+    const direct=shortHiring.test(normalized)||opening.test(normalized)||referral;
+    if(!direct&&(employmentUpdate.test(normalized)||resumeHistory.test(normalized)))
+      return report('mismatch','Personal experience without a current opening.');
+    const linkedRole=/\b[\w-]+ intern(?:ship)?(?: \([^)]{1,48}\))? at @\w+\b.{0,420}https:\/\/link/.test(normalized);
+    const apply=application.test(normalized)||linkedRole||/\bapplication link\s*:\s*https?:\/\//.test(normalized)||vacancyCard;
     if(!direct&&!apply&&/\bcongratulations to\b.{0,110}\b(?:role|position) as\b/.test(normalized))
       return report('mismatch','Personal experience without a current opening.');
     if(seekingOpening.test(normalized)||hiringInquiry.test(normalized)&&!apply||jobSeeker.test(normalized)&&!direct)
@@ -307,6 +321,16 @@ export function assessIntent(text:string,rule:Rule,policy:QualityPolicy):IntentM
   }
   if(/\b(?:i (?:wish|need)|please (?:launch|release|ship)|hoping (?:for|that)|when will|anyone have|looking for (?:an? |some )?(?:guide|tutorial))\b/.test(normalized)&&!/(?:^|[.!?]\s+)(?:we|i) (?:have )?(?:launched|published|released|built|wrote)\b/.test(normalized))
     return report('unclear','A request or wish, without evidence of an announcement.');
+  if(/\b(?:never|not|hasn['’]t|haven['’]t|didn['’]t|won['’]t|no plans to|yet to) (?:yet |actually )?(?:launch|ship|announce|publish|release|confirm|discover|prove)(?:d|ed|ing)?\b|\b(?:rumou?r|unconfirmed|speculation) (?:only|has it)\b/.test(normalized))
+    return report('mismatch','Negated or unconfirmed announcement.');
+  // A requested, hypothetical or deferred event is not evidence that it happened.
+  const evidence=/\b(?:we|i) (?:have )?(?:published|launched|released|wrote|shipped|measured|found)\b/.test(normalized);
+  if(!evidence&&(/\b(?:can|could|would|will) (?:you|anyone|somebody|someone|they) (?:please )?(?:share|show|write|release|launch|recommend|publish|explain|send|ship)\b/.test(normalized)||
+     /\b(?:postponed|cancelled|canceled|delayed indefinitely|predictions?|wishlist|wish list|has yet to|no results yet|not yet available)\b/.test(normalized)&&intent!=='News and announcements'))
+    return report('unclear','Request, prediction or postponed event without a confirmed result.');
+  if(!evidence&&/\b(?:hiring|seeking (?:participants|volunteers)|(?:assistant|writer|developer|engineer) wanted|recruiting (?:participants|volunteers))\b/.test(normalized)&&
+      (intent==='Research and discoveries'||intent==='Technical insights and educational content'))
+    return report('mismatch','Recruitment request without published results or technical guidance.');
   const {activity,specifics,reason}=editorialIntents[intent];
   const details=specifics.filter(pattern=>pattern.test(normalized)).length;
   return activity.test(normalized)&&(details||/https?:\/\//.test(normalized))
@@ -361,7 +385,10 @@ export function assessQuality(store:Store|undefined,post:Candidate,policy:Qualit
   const strength=policy.level==='Relaxed'?.45:policy.level==='Strict'?1.25:1;
   const threshold=policy.minimum;
   const similar=(saved?json<Neighbor[]>(saved.neighbors):[]).filter(other=>other.exact||other.overlap>=policy.similarity||other.link&&other.overlap>=Math.max(.35,policy.similarity-.25));
-  const duplicate=similar.some(other=>other.information>=features.information-2);
+  const direct=/\b(?:we(?: are|['’]re) hiring|join our team|our team is hiring)\b/i.test(post.text);
+  // Let a stronger primary source compete with an older share for the same group.
+  const duplicate=similar.some(other=>other.information>=features.information-2&&
+    !(direct&&post.kind==='original'&&!other.sameAuthor&&!other.exact&&features.information>=other.information));
   const gated=gatedEngagement.test(post.text),bait=gated||noise.test(post.text),offerRisk=recruitmentRisk(post.text),promotional=policy.promotion&&promo.test(post.text);
   const matching=topic[policy.profile]?.filter(pattern=>pattern.test(post.text)).length??0;
   const custom=policy.profile==='Custom'?(policy.usefulTerms??[]).filter(term=>normalize(post.text).includes(normalize(term))).length:0;

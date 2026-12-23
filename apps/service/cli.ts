@@ -108,7 +108,7 @@ async function serve() {
   const allowed=()=>store.value('collection:permission',false)?permission.signal:undefined;
   const collectionLog=join(profile,'collection.log');
   const makeSession=(slot:string):WebsiteSession=>new WebsiteSession(store,new OSVault(profile+':website'+(slot==='default'?'':':'+slot)),
-    live?twscrapeDriver(twscrape,join(profile,'monitor.sqlite'),signal=>desktop.collectionCredentials(accounts.remembered(slot),signal,slot),allowed):undefined,
+    live?twscrapeDriver(twscrape,join(profile,'monitor.sqlite'),signal=>desktop.collectionCredentials(accounts.remembered(slot),signal,slot),allowed,slot):undefined,
     Date.now,slot,true,(operation,reason,status)=>{
       const number=store.localAccounts.findIndex(account=>account.id===slot)+1;
       writeCollectionDiagnostic(collectionLog,number,operation,reason,status);
@@ -137,14 +137,22 @@ async function serve() {
     : undefined;
   const monitor:Monitor=new Monitor(store,Date.now,desktop?.notify,(source,id,url)=>{
     if(desktop)desktop.send({type:'activate',source,id,url});
-    else if(url) openBrowser(url);
+    else if(url&&source==='x') openBrowser(url);
     else void control<{url:string}>('bootstrap','POST',{post:id,source,external:true}).then(result=>openBrowser(result.url)).catch(()=>{});
   },accounts);
+  if(!uninstall&&store.value<number>('ranking:version',0)<5){
+    store.db.transaction(()=>{
+      monitor.reprocessInternships(true);
+      monitor.rerankStored();
+      store.set('ranking:version',5);
+    })();
+  }
   const root=process.env.MONITOR_WEB_ROOT??resolve(dirname(file),file.endsWith('.ts')?'../../apps/web/out':'../apps/web/out');
   const stop=()=>{
     if (shutting) return;
     shutting=true;
     void (async()=>{
+      twscrape.close();
       await monitor.stop();
       await service.api.close();
       store.close();
@@ -156,6 +164,7 @@ async function serve() {
   };
   const erase=async()=>{
     permission.abort();
+    twscrape.close();
     monitor.pause(true);
     await monitor.stop();
     store.set('erase:pending',true);
@@ -184,6 +193,7 @@ async function serve() {
   const service=createApi(monitor,{profile,webRoot:root,controlToken:token,stop,erase,browserAccount,accounts,twscrape,browserLauncher,
     eraseForUninstall:uninstall,
     ...(live?{collectionPermission:(enabled:boolean)=>{
+      twscrape.close();
       permission.abort();
       permission=new AbortController();
       store.db.transaction(()=>{
@@ -208,7 +218,8 @@ async function serve() {
   desktop?.onShutdown(stop);
   desktop?.onBrowserAccount((state,slot)=>accounts.setBrowser(state,slot));
   if(!uninstall&&store.value('erase:pending',false)) await erase().catch(()=>{});
-  if(desktop&&!uninstall)for(const {id} of store.localAccounts)if(accounts.remembered(id))
+  // A paused startup must not inspect saved browser sessions. The user can check them explicitly.
+  if(desktop&&!uninstall&&!store.paused)for(const {id} of store.localAccounts)if(accounts.remembered(id))
     void accounts.browser(id,{action:'check'}).catch(()=>accounts.setBrowser({status:'Temporarily unavailable',persistent:true},id));
   if(!uninstall)monitor.start();
   desktop?.send({type:'ready'});

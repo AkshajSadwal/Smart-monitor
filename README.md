@@ -61,3 +61,9 @@ Run `npm.cmd run typecheck`, `npm.cmd run lint` and `npm.cmd test` to verify the
 ## Licenses and attribution
 
 This repository does not declare a project-wide open-source license. Third-party components retain their own licenses and notices. See [Third-party notices](THIRD-PARTY-NOTICES.md).
+
+### Packaging security
+
+Build from a trusted checkout and a private, trusted download cache. Keep checksum verification enabled. The desktop builder still requires tar 7 through its packaging and native rebuild tools. Untrusted archives could cause path traversal or resource exhaustion during a build. Use an isolated, unprivileged builder and discard any untrusted cache before packaging. Upgrade to a builder supporting patched tar (8.0.2 or newer) when available.
+
+Legacy archive and temporary-file helpers also depend on glob 7. Braces in the working directory can interfere with absolute ignore rules. The packaging script rejects braces in build and output paths and stages files from an allowlist. These tools are development dependencies. Run `npm audit` and `npm audit --omit=dev` separately and review the staged runtime lock before release.

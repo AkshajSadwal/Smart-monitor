@@ -268,6 +268,33 @@ test('watchlist editing, form validation, keyboard focus and feed loading recove
   expect(await page.evaluate(()=>document.documentElement.scrollWidth<=window.innerWidth)).toBe(true);
 });
 
+test('Employer boards can be selected independently while paused and links to the collected listings',async({page})=>{
+  await page.goto(cli('open','--print'));
+  await expect(page.getByRole('button',{name:'Start monitoring'})).toBeVisible();
+  await page.getByRole('link',{name:'Data sources',exact:true}).click();
+  const card=page.locator('section').filter({has:page.getByRole('heading',{name:'Employer boards'})}).last();
+  await card.getByText(/Manage employer boards/).click();
+  await card.getByLabel('Provider').selectOption('Lever');
+  await card.getByLabel('Board name').fill('fixture-company');
+  await card.getByRole('button',{name:'Add board'}).click();
+  const row=card.locator('.preference-row').filter({hasText:'fixture-company'});
+  await expect(row.getByRole('checkbox')).toBeChecked();
+  await row.getByRole('checkbox').click();
+  await expect(row.getByRole('checkbox')).not.toBeChecked();
+  await page.reload();
+  await card.getByText(/Manage employer boards/).click();
+  await expect(row.getByRole('checkbox')).not.toBeChecked();
+  await row.getByRole('button',{name:'Remove'}).click();
+  await expect(row).toHaveCount(0);
+  await card.getByRole('button',{name:'Use employer boards'}).click();
+  await expect(card.getByRole('button',{name:'Selected',exact:true})).toBeDisabled();
+  await page.reload();
+  await expect(card.getByRole('button',{name:'Selected',exact:true})).toBeDisabled();
+  await card.getByRole('link',{name:'View listings'}).click();
+  await expect(page).toHaveURL(/collector=ashby&view=collected/);
+  await expect(page.locator('select').filter({has:page.locator('option[value="ashby"]')}).first()).toHaveValue('ashby');
+});
+
 test('local source controls validate sharing and import posts from a JSON file',async({page})=>{
   await page.goto(cli('open','--print'));
   await page.getByRole('link',{name:'Watchlists',exact:true}).click();

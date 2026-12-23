@@ -218,6 +218,12 @@ test('saved slots resume independently after restart and only a rejected grant e
     time+=300_000;
     assert.ok(await accounts.collect(lists,time,signal,commit));
     assert.deepEqual(committed,['default',second]);
+    const firstState=store.value('website:state',{});
+    store.set('website:state',{...firstState,status:'Temporarily unavailable',retryAt:time-1,failureReason:'worker-unavailable'});
+    assert.equal(accounts.state.status,'Connected');
+    assert.equal(accounts.accounts[0].collection,'Temporarily unavailable');
+    assert.equal(accounts.accounts[1].collection,'Connected');
+    store.set('website:state',firstState);
     assert.deepEqual(profiles,['default',second,second]);
     assert.deepEqual(JSON.parse(other.values.get('website-grant')!),[secondFingerprint,'57']);
     assert.deepEqual(JSON.parse(first.values.get('website-grant')!),['a'.repeat(64),'56']);
@@ -560,4 +566,51 @@ test('aborting a stalled session response cannot commit posts or a cursor',async
     assert.equal(account.state.status,'Connected');
     assert.equal(store.count("SELECT count(*) n FROM settings WHERE key LIKE 'website:cursor:%'"),0);
   }finally{store.close();}
+});
+
+test('production query protocol counts raw, stale, repeated, unmatched and updated posts once',async t=>{
+  const store=new Store(':memory:'),{vault}=credentials();
+  let now=initial,index=0;
+  const driver=twscrapeDriver({async live(operation,_file,_account,options){
+    if(operation==='profile')return {status:200,id:'56',handle:'fixture'};
+    const item=(id:string,text:string)=>({...candidate,id,canonicalId:id,namespace:'x' as const,text,media:null});
+    const query=(options as {query:string}).query;
+    if(index++)assert.match(query,/since_id:3/);
+    store.set('twscrape:operations',[[now,'support'],[now+1,'search']]);
+    const pages={attempted:1,received:1,raw:4,repeated:1,limited:false};
+    if(index===3)return {status:200,items:[],pages:{...pages,raw:0,repeated:0}};
+    if(index===4)return {status:403,reason:'upstream-restricted',pages:{...pages,raw:0,repeated:0,received:0}};
+    return {status:200,pages,items:[item('1','SQLite release '+index),item('2','unrelated material'),
+      {...item('3','SQLite'),createdAt:initial-8*86400000}]};
+  }},'fixture',async()=>({status:'Connected',handle:'fixture',expiresAt:initial+86400000,fingerprint:'a'.repeat(64),authToken:'fixture',csrfToken:'fixture'}),undefined,'default');
+  const connection=new WebsiteSession(store,vault,driver,()=>now,'default',true);
+  const monitor=new Monitor(store,()=>now,async()=>'submitted',undefined,connection);
+  t.after(async()=>{await monitor.stop();store.close();});
+  store.set('preferences',{engagementRefresh:false,followingSync:false,intervalSeconds:2700});
+  for(const name of ['One','Two'])store.saveList(watchlist.parse({name,freshness:{mode:'duration',seconds:172800},
+    terms:[{kind:'word',text:'SQLite',direction:'include'}]}),now);
+  await connection.connect(signal);
+  store.run('UPDATE data_sources SET active=0 WHERE active=1');
+  store.run("UPDATE data_sources SET active=1 WHERE id='session'");
+  monitor.pause(false);
+  for(let cycle=0;cycle<4;cycle++){
+    await monitor.tick();
+    const r=store.coverage('session').report!;
+    assert.equal(r.requests,2,JSON.stringify({cycle,r,index}));
+    assert.equal(r.raw,r.known+r.newPosts+r.invalid+r.repeated);
+    assert.equal(r.known+r.newPosts,r.unmatched+r.review+r.recommended+r.spam+r.ineligible+r.grouped+(r.lowConfidence??0));
+    if(cycle===0)assert.deepEqual([r.newPosts,r.invalid,r.repeated,r.matches,r.unmatched],[2,1,1,2,1]);
+    if(cycle===1)assert.deepEqual([r.known,r.updated,r.newPosts],[2,1,0]);
+    if(cycle===2)assert.equal(r.outcome,'Empty');
+    if(cycle===3)assert.equal(r.outcome,'Failed');
+    now+=2700000;
+  }
+  assert.equal(connection.state.status,'Restricted');
+  assert.equal(connection.nextAllowedAt,Infinity);
+  now+=2*3600000;
+  await monitor.tick();
+  const restored=new WebsiteSession(store,vault,driver,()=>now,'default',true);
+  assert.equal(restored.state.status,'Restricted');
+  assert.equal(await restored.collect(store.lists,now,signal,()=>assert.fail('Restricted')),false);
+  assert.equal(index,4);
 });

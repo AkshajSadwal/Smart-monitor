@@ -2,7 +2,8 @@ import {z} from 'zod';
 import {freshnessCutoff,isFresh,type Candidate,type Watchlist} from '../../packages/contracts/index';
 import {collectedPost,type Collector,type CommitPage} from '../../packages/collection-core/collector';
 import {abortable,readJson,resetTime} from '../../packages/collection-core/http';
-import {searchTimeoutMs} from './twscrape-worker';
+import {classifyBatch,planSearch,recordReport,startReport} from './discovery';
+import {pageStats,searchTimeoutMs} from './twscrape-worker';
 import {ApiError} from './api';
 import {hash,type Store} from './storage';
 import type {Vault} from './credential-store';
@@ -25,8 +26,9 @@ export interface AuthorizedWebsiteDriver {
   readonly authorizationReference:string;
   readonly capabilities?:readonly string[];
   readonly minPollMs?:number;
+  readonly incremental?:boolean;
   authorizeInteractively(signal:AbortSignal):Promise<unknown>;
-  search(grant:string,lists:Watchlist[],cursor:string|null,signal:AbortSignal,since?:number,renew?:BindingRenewal):Promise<Response>;
+  search(grant:string,lists:Watchlist[],cursor:string|null,signal:AbortSignal,since?:number,renew?:BindingRenewal,planned?:string):Promise<Response>;
   lookup?(grant:string,posts:Candidate[],signal:AbortSignal,renew?:BindingRenewal):Promise<Response>;
   following?(grant:string,signal:AbortSignal,renew?:BindingRenewal):Promise<Response>;
   disconnect?(grant:string):Promise<void>;
@@ -66,6 +68,11 @@ export class WebsiteSession implements Collector {
       while(start>0&&operations[end][0]-operations[start-1][0]<=searchTimeoutMs&&
         ['support','retry','search'].includes(operations[start-1][1]))start--;
       cost=Math.max(cost,end-start+1);
+    }
+    if(this.driver.incremental){
+      const samples=this.store.value<{requests:number;outcome:string}[]>('discovery-history',[]).slice(-12);
+      // Include costly cold starts and failed initialization, even after ledger expiry.
+      cost=Math.max(cost,...samples.map(s=>s.requests+(s.outcome==='Failed'?2:0)));
     }
     // Scheduling hint only. The worker still enforces both rolling caps on every request.
     const stamps=this.store.value<number[]>('twscrape:requests',[]);
@@ -170,6 +177,7 @@ export class WebsiteSession implements Collector {
       try {
         signal.throwIfAborted();
         this.store.db.transaction(()=>{
+          if(this.store.accountIdentity(this.slot)!==grant.accountId)this.store.run('DELETE FROM settings WHERE key=?','discovery:'+this.slot);
           if(this.state.handle!==grant.handle)
             this.store.run('DELETE FROM settings WHERE key LIKE ? OR key=?',this.key('cursor:%'),this.key('following-next'));
           this.setState({status:'Connected',handle:grant.handle,expiresAt:grant.expiresAt});
@@ -201,7 +209,10 @@ export class WebsiteSession implements Collector {
     const current=()=>!signal.aborted&&generation===this.generation;
     const settings=this.store.settings;
     const key=this.key('cursor:')+hash(JSON.stringify([settings.freshness,lists.map(list=>[list.id,list.revision])]));
-    const cursor=this.store.value<string|null>(key,null);
+    const plan=this.driver.incremental?planSearch(this.store,this.slot,lists):undefined;
+    if(this.driver.incremental&&!plan)return false;
+    const report=plan?{...startReport(now,plan.total),covered:plan.covered,list:plan.list}:undefined;
+    const cursor=plan?null:this.store.value<string|null>(key,null);
     const requestSignal=AbortSignal.any([signal,AbortSignal.timeout(searchTimeoutMs+3000)]);
     try {
       const grant=await this.vault.get('website-grant');
@@ -212,11 +223,13 @@ export class WebsiteSession implements Collector {
       this.setState({...state,status:'Collecting'});
       const cutoffs=lists.map(list=>freshnessCutoff(list.freshness??settings.freshness,now));
       const since=this.isolated&&cutoffs.length&&cutoffs.every(cutoff=>cutoff!==null)?Math.min(...cutoffs as number[]):undefined;
-      const request=this.driver.search(grant,lists,cursor,requestSignal,since,this.renewal(state,generation,requestSignal)).then(response=>{
+      const request=this.driver.search(grant,lists,cursor,requestSignal,since,this.renewal(state,generation,requestSignal),plan?.query).then(response=>{
         if(requestSignal.aborted)void response.body?.cancel().catch(()=>{});
         return response;
       });
       const response=await abortable(request,requestSignal);
+      const stats=report&&response.headers.has('x-monitor-pages')?pageStats.parse(JSON.parse(response.headers.get('x-monitor-pages')!)):undefined;
+      if(report&&stats)Object.assign(report,{attempts:stats.attempted,pages:stats.received,raw:stats.raw,repeated:stats.repeated});
       if(!current()){void response.body?.cancel().catch(()=>{});return false;}
       if(!response.ok){
         void response.body?.cancel().catch(()=>{});
@@ -241,18 +254,32 @@ export class WebsiteSession implements Collector {
       if(!current())return false;
       if(state.expiresAt<=this.clock()){this.failed('search',state,401,undefined,'grant-deadline');return false;}
       if(page.next&&page.next===cursor)throw new Error('Repeated session cursor');
-      const posts=[...new Map(page.items.filter(post=>post.namespace==='x'&&(!lists.length||lists.some(list=>
-        isFresh(post.createdAt,list.freshness??settings.freshness,now))))
-        .map(post=>[post.canonicalId,{...post,...(this.isolated?{collectionAccount:this.slot}:{}),observedAt:Math.min(post.observedAt,now),observation:'website:'+post.observation}])).values()];
+      const valid=page.items.filter(post=>post.namespace==='x'&&(!plan||post.text.trim()&&!this.store.blockedX(post.id)&&!this.store.blockedX(post.canonicalId))&&(!lists.length||lists.some(list=>
+        isFresh(post.createdAt,list.freshness??settings.freshness,now))));
+      const posts=[...new Map(valid.map(post=>[post.canonicalId,{...post,...(this.isolated?{collectionAccount:this.slot}:{}),observedAt:Math.min(post.observedAt,now),observation:'website:'+post.observation}])).values()];
       this.store.db.transaction(()=>{
-        commit(posts,false,key,page.next);
+        if(plan&&report){
+          if(stats&&(stats.raw-stats.repeated!==page.items.length||stats.received>stats.attempted))throw new Error('Invalid search totals');
+          report.raw=stats?.raw??page.items.length;
+          report.invalid=page.items.length-valid.length;
+          report.repeated+=valid.length-posts.length;
+          report.outcome=stats?.samePage?'Repeated':stats?.limited?'Partial':!report.raw?'Empty':report.repeated===report.raw?'Repeated':'Exhausted';
+          classifyBatch(this.store,posts,lists,report,()=>commit(posts,false,'',null));
+          plan.advance(page.items,report);
+          recordReport(this.store,report);
+        }else commit(posts,false,key,page.next);
         this.setState({...state,status:'Connected',lastSuccess:this.clock(),retryAt:undefined,failureReason:undefined});
       })();
       return true;
     } catch(error) {
+      if(report)report.outcome='Failed';
       if(current())this.requestFailed('search',state,error,requestSignal);
       return false;
     } finally {
+      if(report&&report.outcome==='Failed'&&this.store.db.open&&generation===this.generation&&!signal.aborted){
+        if(!report.attempts)report.attempts=this.store.value<[number,string][]>('twscrape:operations',[]).filter(([at,k])=>at>=now&&k==='search').length;
+        recordReport(this.store,report);
+      }
       if(signal.aborted&&generation===this.generation&&this.state.status==='Collecting')this.setState(state);
       this.collecting=false;
     }
@@ -318,6 +345,7 @@ export class WebsiteSession implements Collector {
     return this.change(async()=>{
       const account=this.store.accountIdentity(this.slot);
       this.store.db.transaction(()=>{
+        this.store.run('DELETE FROM settings WHERE key=?','discovery:'+this.slot);
         this.setState({status:'Disconnected'});
         if(!this.isolated)this.store.deactivate('session');
         if(account){

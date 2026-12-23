@@ -24,6 +24,7 @@ const notifications=new Map();
 let worker,window,tray,stopping=false,retry,attempt=0,quitInProgress=false;
 const sleep=ms=>new Promise(resolve=>setTimeout(resolve,ms));
 const icon=()=>nativeImage.createFromPath(join(__dirname,'tray.png'));
+const allowListing=url=>/^https:\/\/(?:jobs\.lever\.co\/[a-zA-Z0-9-]{1,40}\/[a-f0-9-]{36}\/apply|job-boards\.greenhouse\.io\/[a-zA-Z0-9-]{1,40}\/jobs\/\d{1,16})$/.test(url)||/^https:\/\/jobs\.ashbyhq\.com\/[a-zA-Z0-9-]{1,40}\/[a-f0-9-]{36}\/application$/.test(url);
 const allowX=url=>/^https:\/\/x\.com\/i\/web\/status\/\d{1,25}$/.test(url);
 const accountControllers=new Map();
 function accountFor(slot){
@@ -109,8 +110,8 @@ async function ensureWorker(){
       else reply(null);
     }
     if(message?.type==='activate'){
-      if(typeof message.url==='string'&&allowX(message.url))void shell.openExternal(message.url);
-      else if(typeof message.id==='string'&&/^[\w-]{1,100}$/.test(message.id))void openWindow({post:message.id,source:message.source==='x'?'x':'mock'}).catch(report);
+      if(typeof message.url==='string'&&(allowX(message.url)||allowListing(message.url)))void shell.openExternal(message.url);
+      else if(typeof message.id==='string'&&/^[\w-]{1,100}$/.test(message.id))void openWindow({post:message.id,source:message.source==='x'?'x':message.source==='ashby'?'ashby':'mock'}).catch(report);
     }
   });
   child.once('exit',()=>{
@@ -159,7 +160,7 @@ async function openWindow(detail={}){
       if(new URL(target).origin!==origin)event.preventDefault();
     });
     window.webContents.setWindowOpenHandler(({url:target})=>{
-      if(allowX(target))void shell.openExternal(target);
+      if(allowX(target)||allowListing(target))void shell.openExternal(target);
       return {action:'deny'};
     });
   }

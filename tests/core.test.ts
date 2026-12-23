@@ -205,7 +205,7 @@ test('a schema 5 remote profile upgrades paused with saved posts, provenance and
     const upgraded=new Store(path,now);
     assert.equal(upgraded.active.id,'mock');
     assert.equal(upgraded.paused,true);
-    assert.deepEqual(upgraded.sources.map(source=>source.id),['mock','session']);
+    assert.deepEqual(upgraded.sources.map(source=>source.id),['ashby','mock','session']);
     assert.equal(upgraded.value('hosted:config',null),null);
     assert.equal(upgraded.value('retired:remote-credential-origin',null),'https://previous.example.com');
     assert.equal(upgraded.count("SELECT count(*) n FROM monitoring_jobs WHERE id='remote-job'"),0);

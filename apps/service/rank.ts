@@ -1,5 +1,6 @@
 import {isFresh,normalize,termKey,type Candidate,type IntentMatch,type Metrics,type Rule,type Score,type Settings,type Signal,type WatchlistPreview} from '../../packages/contracts/index';
 import {containsTerm,termAlternatives} from '../../packages/contracts/related-terms';
+import {contextualFit} from './context';
 import {assessIntent,type QualityEvidence} from './quality';
 
 import {assessInternship,internshipRank,type ListingReview} from './internship';
@@ -16,7 +17,7 @@ export function freshnessFilter(post:Candidate,rule:Rule,settings:Settings,now:n
 }
 
 type Evaluation=Pick<WatchlistPreview,'keywords'|'intent'|'result'|'reason'>&{unresolved:boolean;requiredFilter?:string};
-export function scorePost(post:Candidate, rule:Rule, settings:Settings, factors:Factors = {}):Evaluation {
+export function keywordEvidence(post:Candidate,rule:Rule){
   const text = normalize(post.text).replace(/https?:\/\/\S+/gu,' ');
   const included = rule.terms.filter(t => t.direction === 'include');
   const find=(term:Rule['terms'][number])=>termAlternatives(term).find(alternative=>containsTerm(text,alternative.value));
@@ -25,6 +26,11 @@ export function scorePost(post:Candidate, rule:Rule, settings:Settings, factors:
     return hit?[{term,evidence:{original:term.text,matched:hit.related?hit.value:term.text,related:hit.related}}]:[];
   });
   const keywords={matched:!!hits.length&&(rule.mode==='ANY'||hits.length===included.length),terms:hits.map(hit=>hit.evidence)};
+  return {keywords,hits,find,included};
+}
+
+export function scorePost(post:Candidate, rule:Rule, settings:Settings, factors:Factors = {}):Evaluation {
+  const {keywords,hits,find,included}=keywordEvidence(post,rule);
   const intent=assessIntent(post.text,rule,rule.quality??settings.quality);
   const reject = (reason:string, unresolved=false):Evaluation => ({result:null,reason,unresolved,keywords,intent});
   const account = post.handle ? normalize(post.handle).replace(/^@/, '') : null;
@@ -37,6 +43,7 @@ export function scorePost(post:Candidate, rule:Rule, settings:Settings, factors:
   const eligibility=rule.jobs||rule.remoteInternship?assessInternship(post,intent,factors.now??post.observedAt,rule.jobs?factors.review:undefined,rule.jobs):undefined;
   if(eligibility){
     if(!rule.jobs){eligibility.state='REJECTED';eligibility.reasons.unshift('Set your vacancy requirements to resume reviews');}
+    if(/Disputed or misleading/.test(intent.reason)){eligibility.state='REJECTED';eligibility.reasons.unshift(intent.reason);}
     if(eligibility.state==='REJECTED')Object.assign(intent,{status:'mismatch',reason:eligibility.reasons[0]});
     else if(intent.status!=='match')Object.assign(intent,{status:'match',reason:'Vacancy details found',details:1});
   }
@@ -110,13 +117,15 @@ export function scorePost(post:Candidate, rule:Rule, settings:Settings, factors:
   }
   if (!quality&&new Set(post.text.match(/https?:\/\/[^\s]+/gi)).size >= 3) penalties.push({reason:'Three or more outbound links',points:10});
   if (!quality&&factors.repeated) penalties.push({reason:'Author repeated the same text',points:15});
+  const fit=settings.contextualRanking&&purposeful&&!quality?.requiredFilter&&!quality?.quality.filtered?contextualFit(post.text,intent.intent):undefined;
+  if(fit!==undefined)quality?.quality.signals.push({name:'Context',value:Math.round(fit*100),detail:'Local concept overlap with your selected intent.'});
   const qualitySignals=quality?.quality.signals.flatMap(signal=>{
     const weight=signal.name==='Content usefulness'?18:signal.name==='Author quality'?6:signal.name==='Freshness'?6:0;
     return weight?[{value:signal.value/100,weight:weight*quality.strength}]:[];
   })??[];
   const rankedSignals=purposeful?signals.filter(signal=>!engagementSignal(signal.key)):signals;
   const bonus=purposeful?Math.min(sparse?2:news?7:4,signals.reduce((sum,signal)=>sum+(engagementSignal(signal.key)?signal.value*signal.weight:0),0)):0;
-  const weighted=[...rankedSignals,...qualitySignals,...(purposeful?[{value:sparse ? .62 : Math.min(1,.92+intent.details*.035),weight:22}]:[])];
+  const weighted=[...rankedSignals,...(fit===undefined?[]:[{value:.65+.35*fit,weight:6}]),...qualitySignals,...(purposeful?[{value:sparse ? .62 : Math.min(1,.92+intent.details*.035),weight:22}]:[])];
   const availableWeight = weighted.reduce((a,s) => a+s.weight,0);
   const relevanceScore = Math.round(Math.max(0,Math.min(intent.status!=='match'?39:sparse?79:100,100*weighted.reduce((a,s) => a+s.value*s.weight,0)/availableWeight + bonus - penalties.reduce((a,p) => a+p.points,0))));
   const score=eligibility?internshipRank(relevanceScore,eligibility):relevanceScore;

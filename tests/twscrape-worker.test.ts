@@ -132,3 +132,31 @@ test('twscrape exports use the local watchlists, SQLite and manual notification 
     assert.ok(source?.pythonWorker);
   }finally{await api.close();store.close();}
 });
+
+test('persistent protocol reuses one worker per binding and retires failed, changed and paused lanes',{skip},async t=>{
+  mkdirSync('.local',{recursive:true});
+  const fixture=mkdtempSync(resolve('.local/python-test-'));
+  const script=join(fixture,'twscrape_worker.py');
+  writeFileSync(script,`import json, sys, os
+for line in sys.stdin:
+    req = json.loads(line)
+    if req["operation"] == "crash":
+        sys.exit(1)
+    print(json.dumps({"result":{"status":200,"id":str(os.getpid())}}),flush=True)
+`);
+  const worker=new TwscrapeWorker(python,fixture);
+  t.after(()=>{worker.close();rmSync(fixture,{recursive:true,force:true});});
+  const invoke=(slot:string,authToken='offline',operation='profile')=>worker.live(operation,'fixture',
+    {handle:'fixture',authToken,csrfToken:'offline'},{},AbortSignal.timeout(6000),slot);
+  const first=(await invoke('A')).id;
+  assert.ok(first);
+  for(let i=0;i<100;i++)assert.equal((await invoke('A')).id,first);
+  const other=(await invoke('B')).id;
+  assert.notEqual(other,first);
+  assert.notEqual((await invoke('A','changed')).id,first);
+  assert.equal((await invoke('B','offline','crash')).status,503);
+  const replacement=(await invoke('B')).id;
+  assert.notEqual(replacement,other);
+  worker.close();
+  assert.notEqual((await invoke('B')).id,replacement);
+});
